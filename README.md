@@ -45,10 +45,17 @@ Requires macOS 27 on Apple silicon and the Xcode command-line tools.
 ./build.sh --login    # also start at login
 ```
 
-## Keyboard shortcut for Next
+## Keyboard shortcuts
 
-The app listens for a distributed notification, so you can bind a key to it with
-Shortcuts ("Run Shell Script"):
+These work in any app:
+
+| Shortcut | Action |
+|---|---|
+| Control-Option-Command-N (⌃⌥⌘N) | Next Aerial |
+| Control-Option-Command-P (⌃⌥⌘P) | Pause / Resume |
+
+The app also listens for a distributed notification, so scripts and Shortcuts can trigger
+Next:
 
 ```bash
 osascript -l JavaScript -e '$.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately("local.aerialdesktop.next", $(), $(), true)'

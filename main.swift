@@ -8,6 +8,7 @@
 // mechanism WindowManager uses. While we hold it, the real wallpaper keeps playing.
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import Wallpaper
 
 let fm = FileManager.default
@@ -474,6 +475,42 @@ final class Player {
 
 }
 
+// MARK: - System-wide keyboard shortcuts
+
+/// Registers shortcuts that work in any app (Carbon hot keys: no Accessibility permission needed).
+final class HotKeys {
+    static var actions: [UInt32: () -> Void] = [:]
+    private static var installed = false
+    private var refs: [EventHotKeyRef?] = []
+
+    /// Control-Option-Command + key
+    static let modifiers = UInt32(controlKey | optionKey | cmdKey)
+    static let menuModifiers: NSEvent.ModifierFlags = [.control, .option, .command]
+
+    func register(keyCode: Int, id: UInt32, _ action: @escaping () -> Void) {
+        HotKeys.installHandler()
+        HotKeys.actions[id] = action
+        var ref: EventHotKeyRef?
+        let hkID = EventHotKeyID(signature: OSType(0x4145524C) /* 'AERL' */, id: id)
+        let status = RegisterEventHotKey(UInt32(keyCode), HotKeys.modifiers, hkID, GetApplicationEventTarget(), 0, &ref)
+        if status != noErr { NSLog("AerialDesktop: shortcut \(id) is taken by another app (\(status))") }
+        refs.append(ref)
+    }
+
+    private static func installHandler() {
+        guard !installed else { return }
+        installed = true
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            var hk = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
+            DispatchQueue.main.async { HotKeys.actions[hk.id]?() }
+            return noErr
+        }, 1, &spec, nil, nil)
+    }
+}
+
 // MARK: - App
 
 @MainActor
@@ -483,6 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pausedByUser = defaults.bool(forKey: "paused")
     var locked = false, asleep = false
     let downloader = Downloader()
+    let hotKeys = HotKeys()
     let progressView = DownloadProgressView()
     var lastUIUpdate = Date.distantPast
     /// Specific aerial we set (nil while macOS's own "Shuffle All" is in charge).
@@ -533,6 +571,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { self?.tick() }
         }
         downloader.fetchSizes(catalog.missing(in: nil)) {}
+
+        // Shortcuts that work anywhere: ⌃⌥⌘N = Next Aerial, ⌃⌥⌘P = Pause / Resume.
+        hotKeys.register(keyCode: kVK_ANSI_N, id: 1) { [weak self] in self?.nextVideo() }
+        hotKeys.register(keyCode: kVK_ANSI_P, id: 2) { [weak self] in self?.togglePause() }
 
         // Continue downloads that were running when the app last quit.
         let saved = (defaults.stringArray(forKey: "downloadQueue") ?? [])
@@ -651,7 +693,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         now.isEnabled = false
         menu.addItem(now)
         menu.addItem(.separator())
-        add(menu, "Next Aerial", #selector(nextVideo), "n")
+        add(menu, "Next Aerial", #selector(nextVideo), "n").keyEquivalentModifierMask = HotKeys.menuModifiers
 
         let catItem = NSMenuItem(title: "Category", action: nil, keyEquivalent: "")
         let cats = NSMenu()
@@ -677,7 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(catItem)
         menu.addItem(downloadMenuItem())
 
-        add(menu, pausedByUser ? "Resume" : "Pause", #selector(togglePause), "p")
+        add(menu, pausedByUser ? "Resume" : "Pause", #selector(togglePause), "p").keyEquivalentModifierMask = HotKeys.menuModifiers
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Aerial Desktop", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }

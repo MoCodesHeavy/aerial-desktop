@@ -18,6 +18,9 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
   and the whole queue, with speed and time left. Downloads continue after the app quits or
   the Mac restarts, picking up partway through the current file, and failed downloads are
   retried.
+- **Repeat This Aerial** keeps the current aerial looping instead of moving on when its
+  video ends. Next Aerial still switches, and the new one repeats. It needs a specific
+  aerial on screen, so with macOS's own Shuffle All, press Next first.
 - **Pause / Resume**
 - Follows changes you make in **System Settings → Wallpaper**.
 
@@ -53,6 +56,7 @@ These work in any app:
 |---|---|
 | Control-Option-Command-N (⌃⌥⌘N) | Next Aerial |
 | Control-Option-Command-P (⌃⌥⌘P) | Pause / Resume |
+| Control-Option-Command-R (⌃⌥⌘R) | Repeat This Aerial on / off |
 
 The app also listens for a distributed notification, so scripts and Shortcuts can trigger
 Next:

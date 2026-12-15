@@ -518,6 +518,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let player = Player()
     var statusItem: NSStatusItem!
     var pausedByUser = defaults.bool(forKey: "paused")
+    /// Keep playing the current aerial instead of moving on when its video ends.
+    var repeatOne = defaults.bool(forKey: "repeat")
     var locked = false, asleep = false
     let downloader = Downloader()
     let hotKeys = HotKeys()
@@ -572,9 +574,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         downloader.fetchSizes(catalog.missing(in: nil)) {}
 
-        // Shortcuts that work anywhere: ⌃⌥⌘N = Next Aerial, ⌃⌥⌘P = Pause / Resume.
+        // Shortcuts that work anywhere: ⌃⌥⌘N = Next Aerial, ⌃⌥⌘P = Pause / Resume, ⌃⌥⌘R = Repeat.
         hotKeys.register(keyCode: kVK_ANSI_N, id: 1) { [weak self] in self?.nextVideo() }
         hotKeys.register(keyCode: kVK_ANSI_P, id: 2) { [weak self] in self?.togglePause() }
+        hotKeys.register(keyCode: kVK_ANSI_R, id: 3) { [weak self] in self?.toggleRepeat() }
 
         // Continue downloads that were running when the app last quit.
         let saved = (defaults.stringArray(forKey: "downloadQueue") ?? [])
@@ -671,7 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func scheduleRotation() {
         rotateTimer?.invalidate()
-        guard let id = current else { return }
+        guard let id = current, !repeatOne else { return }
         Task { @MainActor in
             let secs = (try? await AVURLAsset(url: videoURL(id)).load(.duration).seconds) ?? 300
             rotateTimer = Timer.scheduledTimer(withTimeInterval: max(60, secs.isFinite ? secs : 300), repeats: false) { [weak self] _ in
@@ -694,6 +697,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(now)
         menu.addItem(.separator())
         add(menu, "Next Aerial", #selector(nextVideo), "n").keyEquivalentModifierMask = HotKeys.menuModifiers
+        let rep = add(menu, current == nil ? "Repeat This Aerial (press Next first)" : "Repeat This Aerial",
+                      #selector(toggleRepeat), "r")
+        rep.keyEquivalentModifierMask = HotKeys.menuModifiers
+        rep.state = repeatOne ? .on : .off
+        rep.isEnabled = current != nil || repeatOne
 
         let catItem = NSMenuItem(title: "Category", action: nil, keyEquivalent: "")
         let cats = NSMenu()
@@ -745,6 +753,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func nextVideo() { playNext() }
+
+    @objc func toggleRepeat() {
+        // In macOS's own shuffle we can't tell which aerial is on screen, so there's nothing to repeat yet.
+        guard current != nil || repeatOne else { NSSound.beep(); return }
+        repeatOne.toggle()
+        defaults.set(repeatOne, forKey: "repeat")
+        scheduleRotation()          // off: move on when this video ends; on: stay
+    }
 
     @objc func togglePause() {
         pausedByUser.toggle()

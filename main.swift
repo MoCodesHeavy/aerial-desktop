@@ -1,0 +1,620 @@
+// AerialDesktop: makes macOS's own aerial wallpaper keep playing on the desktop
+// (no extra layer), lets you pick categories / skip aerials from the menu bar,
+// and downloads missing aerials from Apple's catalog.
+//
+// How it plays: the wallpaper engine (WallpaperAgent) animates aerials while it is
+// in its "idle" presentation mode. Apple's Wallpaper.framework lets a client hold an
+// idle assertion (WallpaperPresentationModeAssertion.takeIdleAssertion), the same
+// mechanism WindowManager uses. While we hold it, the real wallpaper keeps playing.
+import AppKit
+import AVFoundation
+import Wallpaper
+
+let fm = FileManager.default
+let aerialsDir = fm.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/com.apple.wallpaper/aerials")
+let videosDir = aerialsDir.appendingPathComponent("videos")
+let manifestDir = aerialsDir.appendingPathComponent("manifest")
+let indexPlist = fm.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/com.apple.wallpaper/Store/Index.plist")
+let aerialsProvider = "com.apple.wallpaper.choice.aerials"
+let defaults = UserDefaults.standard
+
+func allVideos() -> [URL] {
+    let files = (try? fm.contentsOfDirectory(at: videosDir, includingPropertiesForKeys: nil)) ?? []
+    return files.filter { $0.pathExtension.lowercased() == "mov" }
+}
+func assetID(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+func videoURL(_ id: String) -> URL { videosDir.appendingPathComponent(id + ".mov") }
+
+func gb(_ bytes: Int64) -> String { String(format: "%.1f GB", Double(bytes) / 1e9) }
+func freeSpace() -> Int64 {
+    let v = try? fm.homeDirectoryForCurrentUser.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    return v?.volumeAvailableCapacityForImportantUsage ?? 0
+}
+
+// MARK: - Apple's aerial catalog
+
+struct Group { let id: String; let name: String; let order: Int }
+struct Category { let group: Group; let places: [Group] }
+struct Asset { let id: String; let name: String; let groups: Set<String>; let url: URL? }
+
+enum Selection: Equatable {
+    case all, category(String), place(String)
+    var key: String {
+        switch self { case .all: return "all"; case .category(let i): return "cat:" + i; case .place(let i): return "place:" + i }
+    }
+    init(key: String) {
+        if key.hasPrefix("cat:") { self = .category(String(key.dropFirst(4))) }
+        else if key.hasPrefix("place:") { self = .place(String(key.dropFirst(6))) }
+        else { self = .all }
+    }
+}
+
+final class Catalog {
+    var categories: [Category] = []     // every category/place in Apple's catalog
+    var assets: [String: Asset] = [:]   // every landscape aerial in Apple's catalog
+    var downloaded: Set<String> = []
+
+    init() { load() }
+
+    func load() {
+        categories = []; assets = [:]
+        downloaded = Set(allVideos().map(assetID))
+        guard let data = try? Data(contentsOf: manifestDir.appendingPathComponent("entries.json")),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        var strings: [String: String] = [:]
+        let tableURL = manifestDir.appendingPathComponent("TVIdleScreenStrings.bundle/Contents/Resources/Localizable.nocache.loctable")
+        // The table maps language -> [key: text], plus a "LocProvenance" entry that is not a
+        // string table, so read it loosely (a strict cast drops the whole table).
+        if let d = try? Data(contentsOf: tableURL),
+           let table = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [String: Any] {
+            let langs = table.filter { $0.value is [String: String] }.map(\.key)
+            let lang = Bundle.preferredLocalizations(from: langs, forPreferences: nil).first ?? "en"
+            strings = (table["en"] as? [String: String] ?? [:])
+                .merging(table[lang] as? [String: String] ?? [:]) { _, local in local }
+        }
+        func text(_ key: Any?) -> String { let k = key as? String ?? ""; return strings[k] ?? k }
+
+        for a in json["assets"] as? [[String: Any]] ?? [] {
+            guard let id = a["id"] as? String else { continue }
+            // Portrait variants are for rotated displays; skip them unless already downloaded.
+            let portrait = (a["variant"] as? [String: Any])?["orientation"] as? String == "portrait"
+            if portrait && !downloaded.contains(id) { continue }
+            var name = text(a["localizedNameKey"])
+            if name == a["localizedNameKey"] as? String, let label = a["accessibilityLabel"] as? String { name = label }
+            assets[id] = Asset(id: id, name: name,
+                               groups: Set((a["categories"] as? [String] ?? []) + (a["subcategories"] as? [String] ?? [])),
+                               url: (a["url-4K-SDR-240FPS"] as? String).flatMap(URL.init(string:)))
+        }
+        for c in json["categories"] as? [[String: Any]] ?? [] {
+            guard let id = c["id"] as? String, !members(of: id).isEmpty else { continue }
+            let places = (c["subcategories"] as? [[String: Any]] ?? []).compactMap { s -> Group? in
+                guard let sid = s["id"] as? String, !members(of: sid).isEmpty else { return nil }
+                return Group(id: sid, name: text(s["localizedNameKey"]), order: s["preferredOrder"] as? Int ?? 0)
+            }.sorted { $0.name < $1.name }
+            categories.append(Category(group: Group(id: id, name: text(c["localizedNameKey"]), order: c["preferredOrder"] as? Int ?? 0), places: places))
+        }
+        categories.sort { $0.group.order < $1.group.order }
+    }
+
+    func members(of group: String?) -> [Asset] {
+        guard let group else { return Array(assets.values) }
+        return assets.values.filter { $0.groups.contains(group) }
+    }
+    func missing(in group: String?) -> [Asset] { members(of: group).filter { !downloaded.contains($0.id) && $0.url != nil } }
+
+    func videos(for sel: Selection) -> [URL] {
+        let all = allVideos()
+        switch sel {
+        case .all: return all
+        case .category(let g), .place(let g):
+            let pick = all.filter { assets[assetID($0)]?.groups.contains(g) == true }
+            return pick.isEmpty ? all : pick
+        }
+    }
+
+    /// "South Africa · Earth"
+    func displayName(_ id: String) -> String {
+        guard let a = assets[id] else { return "Unknown aerial" }
+        let cat = categories.first { a.groups.contains($0.group.id) }?.group.name
+        return cat.map { "\(a.name) · \($0)" } ?? a.name
+    }
+
+    func name(of url: URL?) -> String {
+        guard let url else { return "—" }
+        return assets[assetID(url)]?.name ?? assetID(url)
+    }
+}
+
+let catalog = Catalog()
+var selection = Selection(key: defaults.string(forKey: "selection") ?? "all")
+
+// MARK: - Native wallpaper sync (desktop, Spaces previews, lock screen)
+
+enum NativeWallpaper {
+    static func read() -> NSMutableDictionary? {
+        guard let d = try? Data(contentsOf: indexPlist) else { return nil }
+        return (try? PropertyListSerialization.propertyList(from: d, options: .mutableContainersAndLeaves, format: nil)) as? NSMutableDictionary
+    }
+
+    /// Every aerial "choice" dict in the store (all spaces/displays, desktop + lock/idle).
+    static func aerialChoices(in obj: Any) -> [NSMutableDictionary] {
+        var out: [NSMutableDictionary] = []
+        if let d = obj as? NSMutableDictionary {
+            if d["Provider"] as? String == aerialsProvider { out.append(d) }
+            for v in d.allValues { out += aerialChoices(in: v) }
+        } else if let a = obj as? NSArray {
+            for v in a { out += aerialChoices(in: v) }
+        }
+        return out
+    }
+
+    static func assetID(of choice: NSDictionary) -> String? {
+        guard let cfg = choice["Configuration"] as? Data,
+              let p = try? PropertyListSerialization.propertyList(from: cfg, format: nil) as? [String: Any] else { return nil }
+        return p["assetID"] as? String
+    }
+
+    /// The aerial currently set for the desktop on all spaces/displays.
+    static func currentDesktopAsset() -> String? {
+        guard let root = read(),
+              let desktop = (root["AllSpacesAndDisplays"] as? NSDictionary)?["Desktop"] else { return nil }
+        return aerialChoices(in: desktop).first.flatMap(assetID(of:))
+    }
+
+    /// Point every aerial choice at `id`, then restart WallpaperAgent so it shows it.
+    @discardableResult
+    static func set(_ id: String) -> Bool {
+        guard let root = read() else { return false }
+        let choices = aerialChoices(in: root)
+        guard !choices.isEmpty,
+              let cfg = try? PropertyListSerialization.data(fromPropertyList: ["assetID": id], format: .binary, options: 0) else { return false }
+        if defaults.string(forKey: "originalNativeAsset") == nil, let orig = choices.first.flatMap(assetID(of:)) {
+            defaults.set(orig, forKey: "originalNativeAsset")   // so sync can be turned off cleanly
+        }
+        choices.forEach { $0["Configuration"] = cfg }
+        guard let out = try? PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0),
+              (try? out.write(to: indexPlist, options: .atomic)) != nil else { return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        // -9: a normal quit makes WallpaperAgent save its in-memory settings over ours.
+        p.arguments = ["-9", "WallpaperAgent"]   // launchd restarts it immediately with the new setting
+        try? p.run()
+        return true
+    }
+}
+
+// MARK: - Downloader
+
+final class Downloader: NSObject, URLSessionDownloadDelegate {
+    var pending: [Asset] = []
+    var active: Asset?
+    var done = 0, total = 0
+    var progress: Double = 0
+    var onUpdate: (() -> Void)?
+    var onFinished: ((Asset) -> Void)?
+    lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+    var task: URLSessionDownloadTask?
+    var sizes: [String: Int64] = (defaults.dictionary(forKey: "assetSizes") as? [String: Int64]) ?? [:]
+
+    var isBusy: Bool { active != nil }
+
+    /// HEAD every missing aerial once to learn its size (cached).
+    func fetchSizes(_ assets: [Asset], then: @escaping () -> Void) {
+        let need = assets.filter { sizes[$0.id] == nil }
+        guard !need.isEmpty else { return then() }
+        let g = DispatchGroup()
+        for a in need {
+            guard let url = a.url else { continue }
+            var r = URLRequest(url: url); r.httpMethod = "HEAD"
+            g.enter()
+            URLSession.shared.dataTask(with: r) { _, resp, _ in
+                DispatchQueue.main.async {
+                    if let len = (resp as? HTTPURLResponse)?.expectedContentLength, len > 0 { self.sizes[a.id] = len }
+                    g.leave()
+                }
+            }.resume()
+        }
+        g.notify(queue: .main) { defaults.set(self.sizes, forKey: "assetSizes"); then() }
+    }
+
+    func size(of assets: [Asset]) -> Int64 { assets.reduce(0) { $0 + (sizes[$1.id] ?? 500_000_000) } }
+
+    func enqueue(_ assets: [Asset]) {
+        let new = assets.filter { a in a.id != active?.id && !pending.contains { $0.id == a.id } }
+        pending += new; total += new.count
+        if active == nil { startNext() }
+        onUpdate?()
+    }
+
+    func cancel() {
+        task?.cancel(); task = nil
+        pending = []; active = nil; done = 0; total = 0; progress = 0
+        onUpdate?()
+    }
+
+    private func startNext() {
+        guard !pending.isEmpty else { active = nil; done = 0; total = 0; onUpdate?(); return }
+        let a = pending.removeFirst()
+        // Stop if the disk is getting full (keep 5 GB spare).
+        if freeSpace() - (sizes[a.id] ?? 500_000_000) < 5_000_000_000 {
+            let n = pending.count + 1
+            cancel()
+            let alert = NSAlert()
+            alert.messageText = "Downloads stopped: disk almost full"
+            alert.informativeText = "\(n) aerial(s) were not downloaded. \(gb(freeSpace())) is free; Aerial Desktop keeps at least 5 GB free."
+            alert.runModal()
+            return
+        }
+        active = a; progress = 0
+        task = session.downloadTask(with: a.url!)
+        task?.resume()
+        onUpdate?()
+    }
+
+    func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
+                    totalBytesWritten w: Int64, totalBytesExpectedToWrite t: Int64) {
+        guard t > 0 else { return }
+        progress = Double(w) / Double(t)
+        onUpdate?()
+    }
+
+    func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let a = active, (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        let dest = videoURL(a.id)
+        try? fm.removeItem(at: dest)
+        if (try? fm.moveItem(at: location, to: dest)) != nil {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+            onFinished?(a)
+        }
+    }
+
+    func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError error: Error?) {
+        guard t === task else { return }
+        if active != nil { done += 1 }
+        task = nil
+        startNext()
+    }
+}
+
+// MARK: - Keeping the native wallpaper playing
+
+@MainActor
+final class Player {
+    private var assertion: WallpaperPresentationModeAssertion?
+    private var taking = false
+    var wanted = false { didSet { wanted ? take() : release() } }
+    var isHeld: Bool { assertion != nil }
+
+    func take() {
+        guard wanted, assertion == nil, !taking else { return }
+        taking = true
+        Task { @MainActor in
+            defer { taking = false }
+            do {
+                let a = try await WallpaperPresentationModeAssertion.takeIdleAssertion()
+                if wanted { assertion = a }   // if no longer wanted, `a` is dropped and released
+            } catch {
+                NSLog("AerialDesktop: could not take idle assertion: \(error)")
+            }
+        }
+    }
+
+    func release() { assertion = nil }   // deinit tells WallpaperAgent to drop it
+
+    /// After WallpaperAgent restarts, our old assertion belongs to a dead connection.
+    func renew(after seconds: Double = 2) {
+        release()
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.take() }
+    }
+
+}
+
+// MARK: - App
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let player = Player()
+    var statusItem: NSStatusItem!
+    var pausedByUser = defaults.bool(forKey: "paused")
+    var locked = false, asleep = false
+    let downloader = Downloader()
+    /// Specific aerial we set (nil while macOS's own "Shuffle All" is in charge).
+    var current: String?
+    /// What we last wrote to the native store; anything else there came from System Settings.
+    var lastWritten: String?
+    var rotateTimer: Timer?
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        updateIcon()
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+
+        downloader.onFinished = { _ in catalog.load() }
+        downloader.onUpdate = { [weak self] in self?.updateIcon() }
+
+        lastWritten = NativeWallpaper.currentDesktopAsset()
+        if let id = lastWritten, !id.hasPrefix("shuffle") { current = id }
+        apply(selection, restart: false)
+        updatePlaying()
+
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(self, selector: #selector(didSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(didSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(didWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        ws.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(self, selector: #selector(didLock), name: .init("com.apple.screenIsLocked"), object: nil)
+        dnc.addObserver(self, selector: #selector(didUnlock), name: .init("com.apple.screenIsUnlocked"), object: nil)
+        // "Next Aerial" from outside (e.g. a Shortcuts keyboard shortcut running:
+        //   osascript -l JavaScript -e '$.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately("local.aerialdesktop.next", $(), $(), true)')
+        dnc.addObserver(self, selector: #selector(nextVideo), name: .init("local.aerialdesktop.next"), object: nil)
+        dnc.addObserver(self, selector: #selector(downloadAllMissing), name: .init("local.aerialdesktop.downloadMissing"), object: nil)
+
+        // Follow System Settings > Wallpaper, and re-take the assertion if WallpaperAgent restarted.
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        downloader.fetchSizes(catalog.missing(in: nil)) {}
+    }
+
+    // MARK: playing state
+
+    /// Play whenever the user hasn't paused and the Mac is awake and unlocked.
+    /// (While locked, macOS plays the aerial on the lock screen by itself.)
+    func updatePlaying() {
+        player.wanted = !pausedByUser && !locked && !asleep
+        updateIcon()
+    }
+
+    var agentPID: pid_t = 0
+    func tick() {
+        // WallpaperAgent restarted (crash, update, or our own switch): our assertion died with it.
+        let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.wallpaper.agent").first?.processIdentifier ?? 0
+        if pid != 0 && agentPID != 0 && pid != agentPID && !switching { player.renew(after: 1) }
+        agentPID = pid
+        if !switching { player.take() }
+
+        guard !locked, !switching, Date() > ignoreStoreUntil,
+              let id = NativeWallpaper.currentDesktopAsset(), id != lastWritten else { return }
+        // Changed in System Settings: go along with it.
+        lastWritten = id
+        rotateTimer?.invalidate()
+        if id.hasPrefix("shuffle") {
+            // Shuffle picked in System Settings: let macOS shuffle (it keeps playing via our
+            // idle assertion). Next Aerial / Category take over again when used.
+            current = nil
+            selection = .all
+            defaults.set(selection.key, forKey: "selection")
+            return
+        }
+        current = id                // one aerial picked in System Settings: keep it, rotate from there
+        defaults.set(selection.key, forKey: "selection")
+        scheduleRotation()
+    }
+
+    // MARK: switching aerials
+
+    /// Point macOS's wallpaper (desktop + lock screen) at `id`.
+    /// Order matters: releasing our assertion makes WallpaperAgent save its settings, so we
+    /// release first, wait for that save, then write ours and force-restart the agent.
+    var switching = false
+    var ignoreStoreUntil = Date.distantPast
+    func setNative(_ id: String) {
+        guard id != lastWritten, !switching else { return }
+        switching = true
+        lastWritten = id
+        ignoreStoreUntil = Date().addingTimeInterval(10)
+        player.release()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
+            if !NativeWallpaper.set(id) { NSLog("AerialDesktop: could not write wallpaper store") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [self] in
+                switching = false
+                player.take()
+            }
+        }
+    }
+
+    func apply(_ sel: Selection, restart: Bool = true) {
+        selection = sel
+        defaults.set(sel.key, forKey: "selection")
+        rotateTimer?.invalidate()
+        // macOS's own shuffle ignores "skip" requests, so we always do the shuffling:
+        // set one specific aerial, then move to the next when its video ends.
+        if restart || current == nil || !catalog.videos(for: sel).map(assetID).contains(current!) {
+            playNext()
+        } else {
+            scheduleRotation()
+        }
+    }
+
+    /// Next aerial within the chosen category/place (we do the shuffling).
+    func playNext() {
+        guard !switching else { return }
+        let pool = catalog.videos(for: selection).map(assetID).filter { $0 != current }
+        guard let id = pool.randomElement() ?? current else { return }
+        current = id
+        setNative(id)
+        scheduleRotation()
+    }
+
+    func scheduleRotation() {
+        rotateTimer?.invalidate()
+        guard let id = current else { return }
+        Task { @MainActor in
+            let secs = (try? await AVURLAsset(url: videoURL(id)).load(.duration).seconds) ?? 300
+            rotateTimer = Timer.scheduledTimer(withTimeInterval: max(60, secs.isFinite ? secs : 300), repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.locked, !self.asleep, !self.pausedByUser else { self?.scheduleRotation(); return }
+                    self.playNext()
+                }
+            }
+        }
+    }
+
+    // MARK: menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        catalog.load()
+        let nowTitle = "Now Playing: " + (current.map(catalog.displayName) ?? "Shuffle (picked by macOS)")
+        let now = NSMenuItem(title: nowTitle, action: nil, keyEquivalent: "")
+        now.isEnabled = false
+        menu.addItem(now)
+        menu.addItem(.separator())
+        add(menu, "Next Aerial", #selector(nextVideo), "n")
+
+        let catItem = NSMenuItem(title: "Category", action: nil, keyEquivalent: "")
+        let cats = NSMenu()
+        cats.addItem(choice("Shuffle All", .all, count: catalog.downloaded.count))
+        cats.addItem(.separator())
+        for c in catalog.categories {
+            let have = catalog.members(of: c.group.id).filter { catalog.downloaded.contains($0.id) }
+            guard !have.isEmpty else { continue }
+            let sub = NSMenu()
+            sub.addItem(choice("All " + c.group.name, .category(c.group.id), count: have.count))
+            let places = c.places.filter { p in have.contains { $0.groups.contains(p.id) } }
+            if !places.isEmpty { sub.addItem(.separator()) }
+            for p in places {
+                sub.addItem(choice(p.name, .place(p.id), count: have.filter { $0.groups.contains(p.id) }.count))
+            }
+            let item = NSMenuItem(title: c.group.name, action: nil, keyEquivalent: "")
+            item.submenu = sub
+            let inThis = selection == .category(c.group.id) || c.places.contains { selection == .place($0.id) }
+            item.state = inThis ? .mixed : .off
+            cats.addItem(item)
+        }
+        catItem.submenu = cats
+        menu.addItem(catItem)
+        menu.addItem(downloadMenuItem())
+
+        add(menu, pausedByUser ? "Resume" : "Pause", #selector(togglePause), "p")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Aerial Desktop", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    @discardableResult
+    func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String) -> NSMenuItem {
+        let i = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        i.target = self
+        return i
+    }
+
+    func choice(_ title: String, _ sel: Selection, count: Int) -> NSMenuItem {
+        let item = NSMenuItem(title: "\(title)  (\(count))", action: #selector(pick(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = sel.key
+        item.state = selection == sel ? .on : .off
+        return item
+    }
+
+    @objc func pick(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        apply(Selection(key: key))
+    }
+
+    @objc func nextVideo() { playNext() }
+
+    @objc func togglePause() {
+        pausedByUser.toggle()
+        defaults.set(pausedByUser, forKey: "paused")
+        updatePlaying()
+    }
+
+    func downloadMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Download Aerials", action: nil, keyEquivalent: "")
+        let m = NSMenu()
+        if let a = downloader.active {
+            let t = NSMenuItem(title: "Downloading \(downloader.done + 1) of \(downloader.total): \(a.name) \(Int(downloader.progress * 100))%",
+                               action: nil, keyEquivalent: "")
+            t.isEnabled = false
+            m.addItem(t)
+            add(m, "Cancel Downloads", #selector(cancelDownloads), "")
+            m.addItem(.separator())
+        }
+        let free = NSMenuItem(title: "\(gb(freeSpace())) free on disk", action: nil, keyEquivalent: "")
+        free.isEnabled = false
+        m.addItem(free)
+        let allMissing = catalog.missing(in: nil)
+        if allMissing.isEmpty {
+            let none = NSMenuItem(title: "All aerials are downloaded", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            m.addItem(none)
+        } else {
+            m.addItem(downloadChoice("Everything Missing", allMissing))
+            m.addItem(.separator())
+            for c in catalog.categories {
+                let missing = catalog.missing(in: c.group.id)
+                guard !missing.isEmpty else { continue }
+                let sub = NSMenu()
+                sub.addItem(downloadChoice("All Missing " + c.group.name, missing))
+                let places = c.places.compactMap { p -> (Group, [Asset])? in
+                    let mp = missing.filter { $0.groups.contains(p.id) }
+                    return mp.isEmpty ? nil : (p, mp)
+                }
+                if !places.isEmpty { sub.addItem(.separator()) }
+                for (p, mp) in places { sub.addItem(downloadChoice(p.name, mp)) }
+                let ci = NSMenuItem(title: c.group.name + " (\(missing.count) missing)", action: nil, keyEquivalent: "")
+                ci.submenu = sub
+                m.addItem(ci)
+            }
+        }
+        item.submenu = m
+        if downloader.isBusy { item.title = "Download Aerials (\(downloader.done + 1)/\(downloader.total))" }
+        return item
+    }
+
+    func downloadChoice(_ title: String, _ assets: [Asset]) -> NSMenuItem {
+        let i = NSMenuItem(title: "\(title)  (\(assets.count), \(gb(downloader.size(of: assets))))",
+                           action: #selector(download(_:)), keyEquivalent: "")
+        i.target = self
+        i.representedObject = assets.map(\.id)
+        return i
+    }
+
+    @objc func downloadAllMissing() {
+        catalog.load()
+        startDownload(catalog.missing(in: nil).map(\.id))
+    }
+
+    @objc func download(_ sender: NSMenuItem) {
+        guard let ids = sender.representedObject as? [String] else { return }
+        startDownload(ids)
+    }
+
+    func startDownload(_ ids: [String]) {
+        let assets = ids.compactMap { catalog.assets[$0] }.filter { !catalog.downloaded.contains($0.id) }
+        downloader.fetchSizes(assets) { [self] in
+            let need = downloader.size(of: assets), free = freeSpace()
+            if need > free - 5_000_000_000 {
+                let alert = NSAlert()
+                alert.messageText = "Not enough disk space"
+                alert.informativeText = "These \(assets.count) aerials need \(gb(need)), and \(gb(free)) is free. Aerial Desktop keeps at least 5 GB free, so pick a smaller category or place."
+                alert.runModal()
+                return
+            }
+            downloader.enqueue(assets)
+        }
+    }
+
+    @objc func cancelDownloads() { downloader.cancel() }
+
+    func updateIcon() {
+        let name = downloader.isBusy ? "arrow.down.circle" : (pausedByUser ? "pause.rectangle" : "play.tv")
+        statusItem?.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "Aerial Desktop")
+    }
+
+    @objc func didLock() { locked = true; updatePlaying() }
+    @objc func didUnlock() { locked = false; updatePlaying() }
+    @objc func didSleep() { asleep = true; updatePlaying() }
+    @objc func didWake() { asleep = false; updatePlaying() }
+}
+
+let app = NSApplication.shared
+let delegate = MainActor.assumeIsolated { AppDelegate() }
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

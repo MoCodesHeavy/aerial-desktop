@@ -1,0 +1,70 @@
+# Aerial Desktop
+
+A small macOS menu bar app that keeps Apple's **own** aerial wallpaper playing on the
+desktop all the time, the way it plays on the lock screen. There's no extra video layer:
+the desktop, lock screen and Mission Control Spaces previews all show the same wallpaper.
+
+## Features
+
+- **Live aerials on the desktop.** The native wallpaper keeps playing while you work, and
+  pauses while the screen is locked or asleep (macOS plays the lock screen itself).
+- **Now Playing** shows the aerial's name and category, for example "South Africa · Earth".
+- **Next Aerial** switches to another aerial.
+- **Category** shuffles all aerials, or one category or place (Landscape → Yosemite, and so
+  on), using Apple's own catalog.
+- **Download Aerials** downloads missing aerials from Apple's aerial server, by category or
+  place. It shows sizes and free space, and refuses downloads that would leave less than
+  5 GB free.
+- **Pause / Resume**
+- Follows changes you make in **System Settings → Wallpaper**.
+
+## How it works
+
+macOS's wallpaper engine (`WallpaperAgent`) animates aerials while it's in its "idle"
+presentation mode. Apple's private `Wallpaper.framework` lets a client hold an idle
+assertion (`WallpaperPresentationModeAssertion.takeIdleAssertion()`), the same mechanism
+WindowManager uses around locking. While the app holds it, the real wallpaper keeps
+playing. It needs no code injection, and System Integrity Protection stays on.
+
+To switch aerials, the app writes the choice to the wallpaper store
+(`~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`), then restarts
+`WallpaperAgent`. macOS's own settings call for this only works for System Settings.
+
+`WallpaperShim/` contains a hand-written Swift interface and link stub for the few
+private calls the app makes. `build.sh` regenerates the stub from your Mac's framework.
+
+## Build
+
+Requires macOS 27 on Apple silicon and the Xcode command-line tools.
+
+```bash
+./build.sh            # build and install to ~/Applications
+./build.sh --login    # also start at login
+```
+
+## Keyboard shortcut for Next
+
+The app listens for a distributed notification, so you can bind a key to it with
+Shortcuts ("Run Shell Script"):
+
+```bash
+osascript -l JavaScript -e '$.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately("local.aerialdesktop.next", $(), $(), true)'
+```
+
+`local.aerialdesktop.downloadMissing` starts downloading every missing aerial.
+
+## Caveats
+
+- This relies on private Apple APIs, which may change in any macOS update. If they do,
+  the wallpaper falls back to normal behavior (a still frame between locks).
+- Switching to a specific aerial briefly restarts the wallpaper engine, so the desktop
+  may flicker.
+- Playing 4K video all the time uses some GPU and battery.
+
+## Uninstall
+
+Quit the app from its menu, then delete `~/Applications/Aerial Desktop.app` and
+`~/Library/LaunchAgents/local.aerialdesktop.plist`.
+
+Aerial videos and names belong to Apple. This project doesn't include any of them; it
+uses the ones macOS manages on your Mac.

@@ -1,0 +1,30 @@
+// swift-interface-format-version: 1.0
+// swift-module-flags: -target arm64e-apple-macos27.0 -enable-library-evolution -module-name Wallpaper
+// Hand-written interface for the few calls Aerial Desktop makes into Apple's private
+// Wallpaper.framework (the same calls WindowManager / System Settings use).
+import Swift
+import _Concurrency
+import Foundation
+final public class WallpaperPresentationModeAssertion {
+  public static func takeIdleAssertion() async throws -> Self
+  public static func takeLockedAssertion() async throws -> Self
+  deinit
+}
+// Opaque to us: we only round-trip it through its own Codable conformance.
+// (Case payload types here are placeholders; we never construct or match cases.)
+public enum WallpaperUserSettings : Swift.Encodable, Swift.Decodable {
+  case allDisplays(Swift.Int)
+  case perDisplaySpace(Swift.Int)
+  public func encode(to encoder: any Swift.Encoder) throws
+  public init(from decoder: any Swift.Decoder) throws
+}
+final public class WallpaperSettingsManager {
+  public static var shared: WallpaperSettingsManager { get }
+  public func synchronize() async throws
+  public var desktopWallpaperUserSettings: WallpaperUserSettings { get }
+  public var idleWallpaperUserSettings: WallpaperUserSettings { get }
+  public func updateDesktopWallpaperUserSettings(_ s: WallpaperUserSettings) async throws
+  public func updateIdleWallpaperUserSettings(_ s: WallpaperUserSettings) async throws
+  public func skipShuffledContent(displayUUID: Foundation.UUID?) async throws
+  deinit
+}

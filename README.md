@@ -21,6 +21,9 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
 - **Repeat This Aerial** keeps the current aerial looping instead of moving on when its
   video ends. Next Aerial still switches, and the new one repeats. It needs a specific
   aerial on screen, so with macOS's own Shuffle All, press Next first.
+- **Show on Lock Screen** puts the aerial in macOS's Now Playing controls (lock screen and
+  Control Center): its name, Repeat On/Off, a still from the video, and ⏯ (pause/resume)
+  and ⏭ (Next Aerial). While nothing else is playing, the keyboard's play key controls it too.
 - **Pause / Resume**
 - Follows changes you make in **System Settings → Wallpaper**.
 

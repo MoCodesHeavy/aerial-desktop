@@ -9,6 +9,7 @@
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
+import MediaPlayer
 import Wallpaper
 
 let fm = FileManager.default
@@ -511,6 +512,71 @@ final class HotKeys {
     }
 }
 
+// MARK: - Lock screen / Control Center ("Now Playing")
+
+/// Shows the aerial in macOS's Now Playing controls (lock screen, Control Center), with
+/// Repeat On/Off underneath. ⏯ pauses/resumes, ⏭ is Next Aerial.
+@MainActor
+final class NowPlaying {
+    private var lastKey = ""
+    private var artwork: [String: MPMediaItemArtwork] = [:]
+    var onToggle: (() -> Void)?
+    var onNext: (() -> Void)?
+    var onRepeat: ((Bool) -> Void)?
+
+    init() {
+        let c = MPRemoteCommandCenter.shared()
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in self?.onToggle?(); return .success }
+        c.playCommand.addTarget { [weak self] _ in self?.onToggle?(); return .success }
+        c.pauseCommand.addTarget { [weak self] _ in self?.onToggle?(); return .success }
+        c.nextTrackCommand.addTarget { [weak self] _ in self?.onNext?(); return .success }
+        c.changeRepeatModeCommand.addTarget { [weak self] e in
+            self?.onRepeat?(((e as? MPChangeRepeatModeCommandEvent)?.repeatType ?? .off) != .off); return .success
+        }
+        for cmd in [c.previousTrackCommand, c.skipBackwardCommand, c.skipForwardCommand,
+                    c.seekForwardCommand, c.seekBackwardCommand, c.changePlaybackPositionCommand,
+                    c.changeShuffleModeCommand, c.changePlaybackRateCommand] { cmd.isEnabled = false }
+    }
+
+    func update(id: String?, title: String, paused: Bool, repeatOn: Bool, enabled: Bool) {
+        let key = "\(id ?? "-")|\(title)|\(paused)|\(repeatOn)|\(enabled)"
+        guard key != lastKey else { return }
+        lastKey = key
+        let center = MPNowPlayingInfoCenter.default()
+        let c = MPRemoteCommandCenter.shared()
+        for cmd in [c.togglePlayPauseCommand, c.playCommand, c.pauseCommand, c.nextTrackCommand, c.changeRepeatModeCommand] {
+            cmd.isEnabled = enabled
+        }
+        guard enabled else { center.nowPlayingInfo = nil; center.playbackState = .stopped; return }
+        c.changeRepeatModeCommand.currentRepeatType = repeatOn ? .one : .off
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: repeatOn ? "🔁 Repeat On" : "Repeat Off",
+            MPMediaItemPropertyAlbumTitle: "Aerial Desktop",
+            MPNowPlayingInfoPropertyPlaybackRate: paused ? 0.0 : 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+        ]
+        if let id, let art = artwork[id] { info[MPMediaItemPropertyArtwork] = art }
+        center.nowPlayingInfo = info
+        center.playbackState = paused ? .paused : .playing
+        if let id, artwork[id] == nil { loadArtwork(id) }
+    }
+
+    /// A still from the aerial for the artwork square.
+    private func loadArtwork(_ id: String) {
+        Task { @MainActor in
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL(id)))
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 600, height: 600)
+            guard let (cg, _) = try? await gen.image(at: CMTime(seconds: 8, preferredTimescale: 600)) else { return }
+            let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            artwork[id] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            lastKey = ""            // redraw with the picture
+            NotificationCenter.default.post(name: .init("AerialNowPlayingArtwork"), object: nil)
+        }
+    }
+}
+
 // MARK: - App
 
 @MainActor
@@ -520,6 +586,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pausedByUser = defaults.bool(forKey: "paused")
     /// Keep playing the current aerial instead of moving on when its video ends.
     var repeatOne = defaults.bool(forKey: "repeat")
+    /// Show in the lock screen / Control Center Now Playing controls.
+    var showNowPlaying = defaults.object(forKey: "nowPlaying") as? Bool ?? true
+    let nowPlaying = NowPlaying()
     var locked = false, asleep = false
     let downloader = Downloader()
     let hotKeys = HotKeys()
@@ -579,6 +648,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKeys.register(keyCode: kVK_ANSI_P, id: 2) { [weak self] in self?.togglePause() }
         hotKeys.register(keyCode: kVK_ANSI_R, id: 3) { [weak self] in self?.toggleRepeat() }
 
+        nowPlaying.onToggle = { [weak self] in self?.togglePause() }
+        nowPlaying.onNext = { [weak self] in self?.nextVideo() }
+        nowPlaying.onRepeat = { [weak self] on in
+            guard let self, on != self.repeatOne else { return }
+            self.toggleRepeat()
+        }
+        NotificationCenter.default.addObserver(forName: .init("AerialNowPlayingArtwork"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshNowPlaying() }
+        }
+        refreshNowPlaying()
+
         // Continue downloads that were running when the app last quit.
         let saved = (defaults.stringArray(forKey: "downloadQueue") ?? [])
             .compactMap { catalog.assets[$0] }.filter { !catalog.downloaded.contains($0.id) }
@@ -597,8 +677,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Play whenever the user hasn't paused and the Mac is awake and unlocked.
     /// (While locked, macOS plays the aerial on the lock screen by itself.)
     func updatePlaying() {
-        player.wanted = !pausedByUser && !locked && !asleep
+        // Keep holding the idle assertion through the lock screen: when you unlock, the login
+        // window drops its own assertion, and if ours isn't already there the engine briefly
+        // falls back to its normal mode and the video visibly slows toward a stop.
+        player.wanted = !pausedByUser && !asleep
         updateIcon()
+        refreshNowPlaying()
+    }
+
+    func refreshNowPlaying() {
+        let title = current.map(catalog.displayName) ?? "Shuffle (picked by macOS)"
+        nowPlaying.update(id: current, title: title, paused: pausedByUser, repeatOn: repeatOne, enabled: showNowPlaying)
     }
 
     var agentPID: pid_t = 0
@@ -608,6 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if pid != 0 && agentPID != 0 && pid != agentPID && !switching { player.renew(after: 1) }
         agentPID = pid
         if !switching { player.take() }
+        refreshNowPlaying()
 
         guard !locked, !switching, Date() > ignoreStoreUntil,
               let id = NativeWallpaper.currentDesktopAsset(), id != lastWritten else { return }
@@ -727,6 +817,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(catItem)
         menu.addItem(downloadMenuItem())
 
+        let np = add(menu, "Show on Lock Screen", #selector(toggleNowPlaying), "")
+        np.state = showNowPlaying ? .on : .off
+        np.toolTip = "Shows the aerial, Repeat On/Off, and pause/next buttons in the lock screen and Control Center media controls."
         add(menu, pausedByUser ? "Resume" : "Pause", #selector(togglePause), "p").keyEquivalentModifierMask = HotKeys.menuModifiers
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Aerial Desktop", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -754,12 +847,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func nextVideo() { playNext() }
 
+    @objc func toggleNowPlaying() {
+        showNowPlaying.toggle()
+        defaults.set(showNowPlaying, forKey: "nowPlaying")
+        refreshNowPlaying()
+    }
+
     @objc func toggleRepeat() {
         // In macOS's own shuffle we can't tell which aerial is on screen, so there's nothing to repeat yet.
         guard current != nil || repeatOne else { NSSound.beep(); return }
         repeatOne.toggle()
         defaults.set(repeatOne, forKey: "repeat")
         scheduleRotation()          // off: move on when this video ends; on: stay
+        refreshNowPlaying()
     }
 
     @objc func togglePause() {
@@ -853,10 +953,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem?.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "Aerial Desktop")
     }
 
-    @objc func didLock() { locked = true; updatePlaying() }
-    @objc func didUnlock() { locked = false; updatePlaying() }
-    @objc func didSleep() { asleep = true; updatePlaying() }
-    @objc func didWake() { asleep = false; updatePlaying() }
+    // While you're away the rotation clock stops, so the wallpaper doesn't change the moment
+    // you come back; the aerial gets a full play after unlock before the next one.
+    @objc func didLock() { locked = true; rotateTimer?.invalidate(); updatePlaying() }
+    @objc func didUnlock() { locked = false; scheduleRotation(); updatePlaying() }
+    @objc func didSleep() { asleep = true; rotateTimer?.invalidate(); updatePlaying() }
+    @objc func didWake() { asleep = false; if !locked { scheduleRotation() }; updatePlaying() }
 }
 
 let app = NSApplication.shared

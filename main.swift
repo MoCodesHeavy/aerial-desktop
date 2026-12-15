@@ -187,18 +187,49 @@ enum NativeWallpaper {
 
 // MARK: - Downloader
 
+let supportDir: URL = {
+    let d = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Aerial Desktop")
+    try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+    return d
+}()
+let resumeDataURL = supportDir.appendingPathComponent("resume.data")
+
+func formatBytes(_ b: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
+}
+func formatDuration(_ secs: Double) -> String {
+    guard secs.isFinite, secs > 0 else { return "—" }
+    let f = DateComponentsFormatter()
+    f.allowedUnits = secs >= 3600 ? [.hour, .minute] : (secs >= 60 ? [.minute] : [.second])
+    f.unitsStyle = .short
+    return f.string(from: secs) ?? "—"
+}
+
 final class Downloader: NSObject, URLSessionDownloadDelegate {
     var pending: [Asset] = []
     var active: Asset?
-    var done = 0, total = 0
-    var progress: Double = 0
+    var done = 0, failedCount = 0, total = 0
+    var failed: [Asset] = []
+    var retryRound = 0
     var onUpdate: (() -> Void)?
     var onFinished: ((Asset) -> Void)?
     lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
     var task: URLSessionDownloadTask?
     var sizes: [String: Int64] = (defaults.dictionary(forKey: "assetSizes") as? [String: Int64]) ?? [:]
 
+    // Progress of the current file and of the whole queue.
+    var written: Int64 = 0, expected: Int64 = 0
+    var totalBytes: Int64 = 0      // everything queued this run
+    var doneBytes: Int64 = 0       // finished (or failed) files this run
+    /// Bytes per second, smoothed over the last few seconds.
+    var speed: Double = 0
+    private var lastSample: (time: Date, bytes: Int64)?
+
     var isBusy: Bool { active != nil }
+    var progress: Double { expected > 0 ? Double(written) / Double(expected) : 0 }
+    var overallProgress: Double { totalBytes > 0 ? Double(doneBytes + written) / Double(totalBytes) : 0 }
+    var remainingBytes: Int64 { max(0, totalBytes - doneBytes - written) }
+    var secondsLeft: Double { speed > 1 ? Double(remainingBytes) / speed : .infinity }
 
     /// HEAD every missing aerial once to learn its size (cached).
     func fetchSizes(_ assets: [Asset], then: @escaping () -> Void) {
@@ -219,26 +250,66 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
         g.notify(queue: .main) { defaults.set(self.sizes, forKey: "assetSizes"); then() }
     }
 
-    func size(of assets: [Asset]) -> Int64 { assets.reduce(0) { $0 + (sizes[$1.id] ?? 500_000_000) } }
+    func size(of a: Asset) -> Int64 { sizes[a.id] ?? 500_000_000 }
+    func size(of assets: [Asset]) -> Int64 { assets.reduce(0) { $0 + size(of: $1) } }
 
     func enqueue(_ assets: [Asset]) {
         let new = assets.filter { a in a.id != active?.id && !pending.contains { $0.id == a.id } }
+        if active == nil && pending.isEmpty { resetCounters() }
         pending += new; total += new.count
+        totalBytes += size(of: new)
+        saveQueue()
         if active == nil { startNext() }
         onUpdate?()
     }
 
     func cancel() {
         task?.cancel(); task = nil
-        pending = []; active = nil; done = 0; total = 0; progress = 0
+        pending = []; active = nil; failed = []
+        try? fm.removeItem(at: resumeDataURL)
+        resetCounters()
+        saveQueue()
         onUpdate?()
     }
 
+    private func resetCounters() {
+        done = 0; failedCount = 0; total = 0; retryRound = 0
+        written = 0; expected = 0; totalBytes = 0; doneBytes = 0; speed = 0; lastSample = nil
+    }
+
+    // MARK: survive app restarts
+
+    /// Remember the queue so downloads continue after a restart or login.
+    func saveQueue() {
+        defaults.set(([active].compactMap { $0 } + pending).map(\.id), forKey: "downloadQueue")
+    }
+
+    /// Called when the app quits: keep what's downloaded so far of the current file.
+    func suspendForQuit(_ completion: @escaping () -> Void) {
+        guard let t = task, let a = active else { return completion() }
+        task = nil
+        t.cancel { data in
+            if let data { try? data.write(to: resumeDataURL); defaults.set(a.id, forKey: "resumeID") }
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
+    // MARK: queue
+
     private func startNext() {
-        guard !pending.isEmpty else { active = nil; done = 0; total = 0; onUpdate?(); return }
+        if pending.isEmpty, !failed.isEmpty, retryRound < 2 {
+            // Try the ones that failed again (slow or dropped connections), up to twice.
+            retryRound += 1
+            pending = failed; failed = []
+        }
+        guard !pending.isEmpty else {
+            active = nil
+            if failedCount == 0 { resetCounters() }
+            saveQueue(); onUpdate?(); return
+        }
         let a = pending.removeFirst()
         // Stop if the disk is getting full (keep 5 GB spare).
-        if freeSpace() - (sizes[a.id] ?? 500_000_000) < 5_000_000_000 {
+        if freeSpace() - size(of: a) < 5_000_000_000 {
             let n = pending.count + 1
             cancel()
             let alert = NSAlert()
@@ -247,21 +318,41 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             alert.runModal()
             return
         }
-        active = a; progress = 0
-        task = session.downloadTask(with: a.url!)
+        active = a; written = 0; expected = size(of: a); lastSample = nil
+        if defaults.string(forKey: "resumeID") == a.id, let data = try? Data(contentsOf: resumeDataURL) {
+            task = session.downloadTask(withResumeData: data)      // pick up where we left off
+        } else {
+            task = session.downloadTask(with: a.url!)
+        }
+        defaults.removeObject(forKey: "resumeID")
+        try? fm.removeItem(at: resumeDataURL)
         task?.resume()
+        saveQueue()
         onUpdate?()
     }
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
                     totalBytesWritten w: Int64, totalBytesExpectedToWrite t: Int64) {
-        guard t > 0 else { return }
-        progress = Double(w) / Double(t)
+        guard downloadTask === task else { return }
+        written = w
+        if t > 0 { expected = t }
+        let now = Date()
+        if let last = lastSample {
+            let dt = now.timeIntervalSince(last.time)
+            if dt >= 0.5 {
+                let instant = Double(w - last.bytes) / dt
+                speed = speed == 0 ? instant : speed * 0.7 + instant * 0.3   // smooth it
+                lastSample = (now, w)
+            }
+        } else {
+            lastSample = (now, w)
+        }
         onUpdate?()
     }
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let a = active, (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard let a = active, status == 200 || status == 206 else { return }
         let dest = videoURL(a.id)
         try? fm.removeItem(at: dest)
         if (try? fm.moveItem(at: location, to: dest)) != nil {
@@ -271,10 +362,82 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError error: Error?) {
-        guard t === task else { return }
-        if active != nil { done += 1 }
+        guard t === task, let a = active else { return }
+        written = 0
+        if fm.fileExists(atPath: videoURL(a.id).path) {
+            done += 1
+            doneBytes += size(of: a)
+            if retryRound > 0 { failedCount = max(0, failedCount - 1) }   // a retry worked
+        } else if retryRound == 0 || !failed.contains(where: { $0.id == a.id }) {
+            failed.append(a)
+            if retryRound == 0 { failedCount += 1 }
+            NSLog("AerialDesktop: download failed for \(a.name): \(error?.localizedDescription ?? "bad response")")
+        }
         task = nil
         startNext()
+    }
+}
+
+// MARK: - Download progress view (shown inside the menu)
+
+final class DownloadProgressView: NSView {
+    let title = NSTextField(labelWithString: "")
+    let fileBar = NSProgressIndicator()
+    let fileInfo = NSTextField(labelWithString: "")
+    let overallTitle = NSTextField(labelWithString: "")
+    let overallBar = NSProgressIndicator()
+    let overallInfo = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 320, height: 118))
+        for bar in [fileBar, overallBar] {
+            bar.isIndeterminate = false; bar.minValue = 0; bar.maxValue = 1; bar.style = .bar
+            bar.controlSize = .small
+        }
+        title.font = .menuFont(ofSize: 13)
+        title.lineBreakMode = .byTruncatingTail
+        overallTitle.font = .menuFont(ofSize: 13)
+        for l in [fileInfo, overallInfo] {
+            l.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            l.textColor = .secondaryLabelColor
+        }
+        let stack = NSStackView(views: [title, fileBar, fileInfo, overallTitle, overallBar, overallInfo])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        stack.setCustomSpacing(10, after: fileInfo)
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 20, bottom: 6, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            fileBar.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+            overallBar.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ d: Downloader) {
+        guard let a = d.active else {
+            title.stringValue = "Downloads finished"
+            fileBar.doubleValue = 1; fileInfo.stringValue = ""
+            overallTitle.stringValue = ""; overallBar.doubleValue = 1; overallInfo.stringValue = ""
+            return
+        }
+        let retry = d.retryRound > 0 ? " (retry)" : ""
+        title.stringValue = "\(a.name)\(retry)"
+        fileBar.doubleValue = d.progress
+        let speed = d.speed > 0 ? "\(formatBytes(Int64(d.speed)))/s" : "starting…"
+        fileInfo.stringValue = "\(formatBytes(d.written)) of \(formatBytes(d.expected))  ·  \(speed)"
+        overallTitle.stringValue = "Aerial \(min(d.done + 1, d.total)) of \(d.total)"
+        overallBar.doubleValue = d.overallProgress
+        var info = "\(formatBytes(d.remainingBytes)) left  ·  about \(formatDuration(d.secondsLeft))"
+        if d.failedCount > 0 { info += "  ·  \(d.failedCount) to retry" }
+        if d.speed > 0 && d.speed < 2_000_000 && d.secondsLeft > 3600 { info += "  ·  slow connection" }
+        overallInfo.stringValue = info
     }
 }
 
@@ -320,6 +483,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pausedByUser = defaults.bool(forKey: "paused")
     var locked = false, asleep = false
     let downloader = Downloader()
+    let progressView = DownloadProgressView()
+    var lastUIUpdate = Date.distantPast
     /// Specific aerial we set (nil while macOS's own "Shuffle All" is in charge).
     var current: String?
     /// What we last wrote to the native store; anything else there came from System Settings.
@@ -334,7 +499,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         downloader.onFinished = { _ in catalog.load() }
-        downloader.onUpdate = { [weak self] in self?.updateIcon() }
+        downloader.onUpdate = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // Progress events arrive many times a second; redraw at most 4 times a second.
+                if Date().timeIntervalSince(self.lastUIUpdate) < 0.25 && self.downloader.isBusy { return }
+                self.lastUIUpdate = Date()
+                self.updateIcon()
+                self.progressView.update(self.downloader)
+            }
+        }
 
         lastWritten = NativeWallpaper.currentDesktopAsset()
         if let id = lastWritten, !id.hasPrefix("shuffle") { current = id }
@@ -359,6 +533,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { self?.tick() }
         }
         downloader.fetchSizes(catalog.missing(in: nil)) {}
+
+        // Continue downloads that were running when the app last quit.
+        let saved = (defaults.stringArray(forKey: "downloadQueue") ?? [])
+            .compactMap { catalog.assets[$0] }.filter { !catalog.downloaded.contains($0.id) }
+        if !saved.isEmpty { downloader.fetchSizes(saved) { [weak self] in self?.downloader.enqueue(saved) } }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard downloader.isBusy else { return .terminateNow }
+        downloader.saveQueue()
+        downloader.suspendForQuit { NSApp.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
     }
 
     // MARK: playing state
@@ -527,10 +713,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func downloadMenuItem() -> NSMenuItem {
         let item = NSMenuItem(title: "Download Aerials", action: nil, keyEquivalent: "")
         let m = NSMenu()
-        if let a = downloader.active {
-            let t = NSMenuItem(title: "Downloading \(downloader.done + 1) of \(downloader.total): \(a.name) \(Int(downloader.progress * 100))%",
-                               action: nil, keyEquivalent: "")
-            t.isEnabled = false
+        if downloader.isBusy {
+            let t = NSMenuItem()
+            t.view = progressView          // live: bars, speed and time left update while the menu is open
+            progressView.update(downloader)
             m.addItem(t)
             add(m, "Cancel Downloads", #selector(cancelDownloads), "")
             m.addItem(.separator())
@@ -563,7 +749,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         item.submenu = m
-        if downloader.isBusy { item.title = "Download Aerials (\(downloader.done + 1)/\(downloader.total))" }
+        if downloader.isBusy {
+            item.title = "Download Aerials — \(Int(downloader.overallProgress * 100))%  ·  \(downloader.speed > 0 ? formatBytes(Int64(downloader.speed)) + "/s" : "starting…")"
+        }
         return item
     }
 

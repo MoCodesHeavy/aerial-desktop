@@ -14,7 +14,10 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
   on), using Apple's own catalog.
 - **Download Aerials** downloads missing aerials from Apple's aerial server, by category or
   place. It shows sizes and free space, and refuses downloads that would leave less than
-  5 GB free.
+  5 GB free. While downloading, the menu shows live progress bars for the current file
+  and the whole queue, with speed and time left. Downloads continue after the app quits or
+  the Mac restarts, picking up partway through the current file, and failed downloads are
+  retried.
 - **Pause / Resume**
 - Follows changes you make in **System Settings → Wallpaper**.
 

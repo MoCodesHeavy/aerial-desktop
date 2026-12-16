@@ -13,11 +13,15 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
 - **Category** shuffles all aerials, or one category or place (Landscape → Yosemite, and so
   on), using Apple's own catalog.
 - **Download Aerials** downloads missing aerials from Apple's aerial server, by category or
-  place. It shows sizes and free space, and refuses downloads that would leave less than
-  5 GB free. While downloading, the menu shows live progress bars for the current file
-  and the whole queue, with speed and time left. Downloads continue after the app quits or
-  the Mac restarts, picking up partway through the current file, and failed downloads are
-  retried.
+  place. While downloading, the menu shows live progress bars for the current file and the
+  whole queue, with speed and time left. Downloads continue after the app quits or the Mac
+  restarts, picking up partway through the current file, and failed downloads are retried.
+  - **Disk space:** macOS marks aerials as purgeable and deletes them when the disk runs low.
+    So downloads pause (keeping the queue) whenever they would leave less than 15 GB really
+    free, and resume by themselves once there's room. The free-space figure is real free
+    space, not macOS's "available" number, which counts purgeable aerials as free.
+  - **Removed aerials:** the menu shows how many aerials macOS has deleted since they were
+    on this Mac, with a **Download Removed Again** item.
 - **Repeat This Aerial** keeps the current aerial looping instead of moving on when its
   video ends. Next Aerial still switches, and the new one repeats. It needs a specific
   aerial on screen, so with macOS's own Shuffle All, press Next first.

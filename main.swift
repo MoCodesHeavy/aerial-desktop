@@ -30,10 +30,16 @@ func assetID(_ url: URL) -> String { url.deletingPathExtension().lastPathCompone
 func videoURL(_ id: String) -> URL { videosDir.appendingPathComponent(id + ".mov") }
 
 func gb(_ bytes: Int64) -> String { String(format: "%.1f GB", Double(bytes) / 1e9) }
+/// Space that is really free right now. (macOS's "available for important use" figure also
+/// counts purgeable files, which includes the aerials themselves, so it overstates the room.)
 func freeSpace() -> Int64 {
-    let v = try? fm.homeDirectoryForCurrentUser.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-    return v?.volumeAvailableCapacityForImportantUsage ?? 0
+    let v = try? fm.homeDirectoryForCurrentUser.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+    return Int64(v?.volumeAvailableCapacity ?? 0)
 }
+
+/// Downloads pause below this much free space, so they don't push macOS into deleting
+/// aerials you already have (it marks them purgeable and removes them when space runs low).
+let downloadReserve: Int64 = 15_000_000_000
 
 // MARK: - Apple's aerial catalog
 
@@ -57,12 +63,21 @@ final class Catalog {
     var categories: [Category] = []     // every category/place in Apple's catalog
     var assets: [String: Asset] = [:]   // every landscape aerial in Apple's catalog
     var downloaded: Set<String> = []
+    /// Aerials that were on this Mac and have since been deleted (macOS purges them for space).
+    var removed: Set<String> = Set(defaults.stringArray(forKey: "removedAerials") ?? [])
 
     init() { load() }
 
     func load() {
         categories = []; assets = [:]
         downloaded = Set(allVideos().map(assetID))
+        var seen = Set(defaults.stringArray(forKey: "seenAerials") ?? [])
+        removed.formUnion(seen.subtracting(downloaded))
+        removed.subtract(downloaded)            // downloaded again
+        seen.formUnion(downloaded)
+        seen.subtract(removed)
+        defaults.set(Array(seen), forKey: "seenAerials")
+        defaults.set(Array(removed), forKey: "removedAerials")
         guard let data = try? Data(contentsOf: manifestDir.appendingPathComponent("entries.json")),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         var strings: [String: String] = [:]
@@ -227,6 +242,10 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     var speed: Double = 0
     private var lastSample: (time: Date, bytes: Int64)?
 
+    /// Waiting for disk space; the queue is kept and resumes by itself.
+    var pausedForSpace = false
+    private var spaceTimer: Timer?
+
     var isBusy: Bool { active != nil }
     var progress: Double { expected > 0 ? Double(written) / Double(expected) : 0 }
     var overallProgress: Double { totalBytes > 0 ? Double(doneBytes + written) / Double(totalBytes) : 0 }
@@ -261,13 +280,14 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
         pending += new; total += new.count
         totalBytes += size(of: new)
         saveQueue()
-        if active == nil { startNext() }
+        if active == nil { pausedForSpace = false; startNext() }
         onUpdate?()
     }
 
     func cancel() {
         task?.cancel(); task = nil
         pending = []; active = nil; failed = []
+        pausedForSpace = false; spaceTimer?.invalidate()
         try? fm.removeItem(at: resumeDataURL)
         resetCounters()
         saveQueue()
@@ -310,16 +330,22 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             saveQueue(); onUpdate?(); return
         }
         let a = pending.removeFirst()
-        // Stop if the disk is getting full (keep 5 GB spare).
-        if freeSpace() - size(of: a) < 5_000_000_000 {
-            let n = pending.count + 1
-            cancel()
-            let alert = NSAlert()
-            alert.messageText = "Downloads stopped: disk almost full"
-            alert.informativeText = "\(n) aerial(s) were not downloaded. \(gb(freeSpace())) is free; Aerial Desktop keeps at least 5 GB free."
-            alert.runModal()
+        // Pause (keeping the queue) if this file would leave less than the reserve free.
+        if freeSpace() - size(of: a) < downloadReserve {
+            pending.insert(a, at: 0)
+            active = nil
+            pausedForSpace = true
+            saveQueue(); onUpdate?()
+            spaceTimer?.invalidate()
+            spaceTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                guard let self, self.pausedForSpace, self.active == nil else { return }
+                if freeSpace() - self.size(of: self.pending.first ?? a) >= downloadReserve {
+                    self.pausedForSpace = false; self.spaceTimer?.invalidate(); self.startNext()
+                }
+            }
             return
         }
+        pausedForSpace = false; spaceTimer?.invalidate()
         active = a; written = 0; expected = size(of: a); lastSample = nil
         if defaults.string(forKey: "resumeID") == a.id, let data = try? Data(contentsOf: resumeDataURL) {
             task = session.downloadTask(withResumeData: data)      // pick up where we left off
@@ -879,9 +905,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(m, "Cancel Downloads", #selector(cancelDownloads), "")
             m.addItem(.separator())
         }
-        let free = NSMenuItem(title: "\(gb(freeSpace())) free on disk", action: nil, keyEquivalent: "")
+        if downloader.pausedForSpace {
+            for line in ["Downloads paused: disk almost full",
+                         "\(downloader.pending.count) waiting · resumes when \(gb(downloadReserve))+ is free"] {
+                let i = NSMenuItem(title: line, action: nil, keyEquivalent: ""); i.isEnabled = false; m.addItem(i)
+            }
+            add(m, "Cancel Downloads", #selector(cancelDownloads), "")
+            m.addItem(.separator())
+        }
+        let free = NSMenuItem(title: "\(gb(freeSpace())) free on disk (downloads keep \(gb(downloadReserve)) free)", action: nil, keyEquivalent: "")
         free.isEnabled = false
         m.addItem(free)
+        let removedNow = catalog.removed.compactMap { catalog.assets[$0] }.filter { !catalog.downloaded.contains($0.id) }
+        if !removedNow.isEmpty {
+            let r = NSMenuItem(title: "\(removedNow.count) removed by macOS to free space", action: nil, keyEquivalent: "")
+            r.isEnabled = false
+            r.toolTip = "macOS treats aerials as purgeable and deletes them when the disk runs low."
+            m.addItem(r)
+            m.addItem(downloadChoice("Download Removed Again", removedNow))
+            m.addItem(.separator())
+        }
         let allMissing = catalog.missing(in: nil)
         if allMissing.isEmpty {
             let none = NSMenuItem(title: "All aerials are downloaded", action: nil, keyEquivalent: "")
@@ -934,14 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func startDownload(_ ids: [String]) {
         let assets = ids.compactMap { catalog.assets[$0] }.filter { !catalog.downloaded.contains($0.id) }
         downloader.fetchSizes(assets) { [self] in
-            let need = downloader.size(of: assets), free = freeSpace()
-            if need > free - 5_000_000_000 {
-                let alert = NSAlert()
-                alert.messageText = "Not enough disk space"
-                alert.informativeText = "These \(assets.count) aerials need \(gb(need)), and \(gb(free)) is free. Aerial Desktop keeps at least 5 GB free, so pick a smaller category or place."
-                alert.runModal()
-                return
-            }
+            // Whatever fits downloads now; the rest waits until there's room (see downloadReserve).
             downloader.enqueue(assets)
         }
     }
@@ -949,7 +985,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func cancelDownloads() { downloader.cancel() }
 
     func updateIcon() {
-        let name = downloader.isBusy ? "arrow.down.circle" : (pausedByUser ? "pause.rectangle" : "play.tv")
+        let name = downloader.isBusy ? "arrow.down.circle"
+            : downloader.pausedForSpace ? "externaldrive.badge.exclamationmark"
+            : (pausedByUser ? "pause.rectangle" : "play.tv")
         statusItem?.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "Aerial Desktop")
     }
 

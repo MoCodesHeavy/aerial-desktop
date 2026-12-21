@@ -302,7 +302,10 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     var pending: [Asset] = []
     var active: Asset?
     private var savedActive = false     // the active file made it into macOS's folder
-    var done = 0, failedCount = 0, total = 0
+    var done = 0, total = 0
+    /// Files Apple's server refused, until a retry works.
+    private var failedIDs: Set<String> = []
+    var failedCount: Int { failedIDs.count }
     var failed: [Asset] = []
     var retryRound = 0
     var onUpdate: (() -> Void)?
@@ -323,6 +326,14 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     var pausedForSpace = false
     private var spaceTimer: Timer?
 
+    /// The connection dropped; the queue is kept and tries again by itself.
+    var waitingForNetwork = false
+    var firstNetworkDelay: Double = 5      // doubles up to a minute while the connection stays down
+    private lazy var networkDelay = firstNetworkDelay
+    private var networkTimer: Timer?
+    /// Resume data of files that were cut off, so they continue instead of starting over.
+    private var partial: [String: Data] = [:]
+
     var isBusy: Bool { active != nil }
     var progress: Double { expected > 0 ? Double(written) / Double(expected) : 0 }
     var overallProgress: Double { totalBytes > 0 ? Double(doneBytes + written) / Double(totalBytes) : 0 }
@@ -340,7 +351,9 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             g.enter()
             URLSession.shared.dataTask(with: r) { _, resp, _ in
                 DispatchQueue.main.async {
-                    if let len = (resp as? HTTPURLResponse)?.expectedContentLength, len > 0 { self.sizes[a.id] = len }
+                    if let h = resp as? HTTPURLResponse, h.statusCode == 200, h.expectedContentLength > 0 {
+                        self.sizes[a.id] = h.expectedContentLength
+                    }
                     g.leave()
                 }
             }.resume()
@@ -352,27 +365,36 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     func size(of assets: [Asset]) -> Int64 { assets.reduce(0) { $0 + size(of: $1) } }
 
     func enqueue(_ assets: [Asset]) {
-        let new = assets.filter { a in a.id != active?.id && !pending.contains { $0.id == a.id } }
-        if active == nil && pending.isEmpty { resetCounters() }
+        if active == nil && pending.isEmpty { resetCounters(); failed = [] }
+        // Skip what's already on its way, including failed files waiting for their retry.
+        let onTheWay = Set((pending + failed + [active].compactMap { $0 }).map(\.id))
+        let new = assets.filter { !onTheWay.contains($0.id) }
         pending += new; total += new.count
         totalBytes += size(of: new)
+        retryRound = 0                      // asked again: failed files get their retries again
         saveQueue()
-        if active == nil { pausedForSpace = false; startNext() }
+        if active == nil { startNext() }
         onUpdate?()
     }
 
     func cancel() {
         task?.cancel(); task = nil
         pending = []; active = nil; failed = []
-        pausedForSpace = false; spaceTimer?.invalidate()
+        partial = [:]
+        stopWaiting()
         try? fm.removeItem(at: resumeDataURL)
         resetCounters()
         saveQueue()
         onUpdate?()
     }
 
+    private func stopWaiting() {
+        pausedForSpace = false; spaceTimer?.invalidate()
+        waitingForNetwork = false; networkTimer?.invalidate()
+    }
+
     private func resetCounters() {
-        done = 0; failedCount = 0; total = 0; retryRound = 0
+        done = 0; failedIDs = []; total = 0; retryRound = 0
         written = 0; expected = 0; totalBytes = 0; doneBytes = 0; speed = 0; lastSample = nil
     }
 
@@ -380,15 +402,21 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
 
     /// Remember the queue so downloads continue after a restart or login.
     func saveQueue() {
-        defaults.set(([active].compactMap { $0 } + pending).map(\.id), forKey: "downloadQueue")
+        defaults.set(([active].compactMap { $0 } + pending + failed).map(\.id), forKey: "downloadQueue")
     }
 
     /// Called when the app quits: keep what's downloaded so far of the current file.
     func suspendForQuit(_ completion: @escaping () -> Void) {
-        guard let t = task, let a = active else { return completion() }
+        func save(_ data: Data?, _ id: String) {
+            if let data, (try? data.write(to: resumeDataURL)) != nil { defaults.set(id, forKey: "resumeID") }
+        }
+        guard let t = task, let a = active else {
+            if let next = pending.first { save(partial[next.id], next.id) }
+            return completion()
+        }
         task = nil
         t.cancel { data in
-            if let data { try? data.write(to: resumeDataURL); defaults.set(a.id, forKey: "resumeID") }
+            save(data, a.id)
             DispatchQueue.main.async { completion() }
         }
     }
@@ -396,6 +424,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     // MARK: queue
 
     private func startNext() {
+        stopWaiting()
         if pending.isEmpty, !failed.isEmpty, retryRound < 2 {
             // Try the ones that failed again (slow or dropped connections), up to twice.
             retryRound += 1
@@ -413,18 +442,17 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             active = nil
             pausedForSpace = true
             saveQueue(); onUpdate?()
-            spaceTimer?.invalidate()
             spaceTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 guard let self, self.pausedForSpace, self.active == nil else { return }
                 if freeSpace() - self.size(of: self.pending.first ?? a) >= downloadReserve {
-                    self.pausedForSpace = false; self.spaceTimer?.invalidate(); self.startNext()
+                    self.startNext()
                 }
             }
             return
         }
-        pausedForSpace = false; spaceTimer?.invalidate()
         active = a; savedActive = false; written = 0; expected = size(of: a); lastSample = nil
-        if defaults.string(forKey: "resumeID") == a.id, let data = try? Data(contentsOf: resumeDataURL) {
+        let fromLastRun = defaults.string(forKey: "resumeID") == a.id ? try? Data(contentsOf: resumeDataURL) : nil
+        if let data = partial.removeValue(forKey: a.id) ?? fromLastRun {
             task = session.downloadTask(withResumeData: data)      // pick up where we left off
         } else {
             task = session.downloadTask(with: a.url!)
@@ -440,6 +468,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
                     totalBytesWritten w: Int64, totalBytesExpectedToWrite t: Int64) {
         guard downloadTask === task else { return }
         written = w
+        networkDelay = firstNetworkDelay
         if t > 0 { expected = t }
         let now = Date()
         if let last = lastSample {
@@ -474,18 +503,63 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError error: Error?) {
         guard t === task, let a = active else { return }
-        written = 0
+        task = nil
         if savedActive {
             done += 1
             doneBytes += size(of: a)
-            if retryRound > 0 { failedCount = max(0, failedCount - 1) }   // a retry worked
-        } else if retryRound == 0 || !failed.contains(where: { $0.id == a.id }) {
+            failedIDs.remove(a.id)
+        } else if let error {
+            // The connection dropped (or the Mac slept). That isn't the file's fault, and the next
+            // file would fail too, so keep the whole queue and try again in a moment.
+            NSLog("AerialDesktop: connection problem at \(a.name): \(error.localizedDescription)")
+            partial[a.id] = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+            // Continue the same file, unless it got nothing this time: then let another go first.
+            pending.insert(a, at: written > 0 ? 0 : pending.count)
+            active = nil
+            return waitForNetwork()
+        } else {
             failed.append(a)
-            if retryRound == 0 { failedCount += 1 }
-            NSLog("AerialDesktop: download failed for \(a.name): \(error?.localizedDescription ?? "bad response")")
+            failedIDs.insert(a.id)
+            NSLog("AerialDesktop: download failed for \(a.name): bad response")
         }
-        task = nil
+        written = 0
         startNext()
+    }
+
+    private func waitForNetwork() {
+        written = 0; speed = 0
+        waitingForNetwork = true
+        saveQueue(); onUpdate?()
+        networkTimer?.invalidate()
+        networkTimer = Timer.scheduledTimer(withTimeInterval: networkDelay, repeats: false) { [weak self] _ in
+            guard let self, self.waitingForNetwork, self.active == nil else { return }
+            self.startNext()
+        }
+        networkDelay = min(60, networkDelay * 2)
+    }
+}
+
+// MARK: - Rotation timer
+
+/// Fires once, after a delay that takes a moment to look up (the video's length). Scheduling
+/// again or cancelling also stops a lookup in progress, so there is never more than one pending.
+@MainActor
+final class RotationTimer {
+    private var timer: Timer?
+    private var generation = 0
+
+    func cancel() { generation += 1; timer?.invalidate(); timer = nil }
+
+    func schedule(after delay: @escaping () async -> Double, _ fire: @escaping @MainActor () -> Void) {
+        cancel()
+        let mine = generation
+        Task { @MainActor in
+            let secs = await delay()
+            guard mine == self.generation else { return }
+            self.timer = Timer.scheduledTimer(withTimeInterval: secs, repeats: false) { _ in
+                MainActor.assumeIsolated { fire() }
+            }
+        }
     }
 }
 
@@ -533,7 +607,8 @@ final class DownloadProgressView: NSView {
 
     func update(_ d: Downloader) {
         guard let a = d.active else {
-            title.stringValue = "Downloads finished"
+            title.stringValue = d.waitingForNetwork ? "Waiting for the connection…"
+                : d.pausedForSpace ? "Paused: disk almost full" : "Downloads finished"
             fileBar.doubleValue = 1; fileInfo.stringValue = ""
             overallTitle.stringValue = ""; overallBar.doubleValue = 1; overallInfo.stringValue = ""
             return
@@ -630,14 +705,15 @@ final class NowPlaying {
     private var lastKey = ""
     private var artwork: [String: MPMediaItemArtwork] = [:]
     var onToggle: (() -> Void)?
+    var onSetPaused: ((Bool) -> Void)?
     var onNext: (() -> Void)?
     var onRepeat: ((Bool) -> Void)?
 
     init() {
         let c = MPRemoteCommandCenter.shared()
         c.togglePlayPauseCommand.addTarget { [weak self] _ in self?.onToggle?(); return .success }
-        c.playCommand.addTarget { [weak self] _ in self?.onToggle?(); return .success }
-        c.pauseCommand.addTarget { [weak self] _ in self?.onToggle?(); return .success }
+        c.playCommand.addTarget { [weak self] _ in self?.onSetPaused?(false); return .success }
+        c.pauseCommand.addTarget { [weak self] _ in self?.onSetPaused?(true); return .success }
         c.nextTrackCommand.addTarget { [weak self] _ in self?.onNext?(); return .success }
         c.changeRepeatModeCommand.addTarget { [weak self] e in
             self?.onRepeat?(((e as? MPChangeRepeatModeCommandEvent)?.repeatType ?? .off) != .off); return .success
@@ -679,7 +755,7 @@ final class NowPlaying {
             gen.maximumSize = CGSize(width: 600, height: 600)
             guard let (cg, _) = try? await gen.image(at: CMTime(seconds: 8, preferredTimescale: 600)) else { return }
             let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-            artwork[id] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            artwork = [id: MPMediaItemArtwork(boundsSize: img.size) { _ in img }]   // only the latest
             lastKey = ""            // redraw with the picture
             NotificationCenter.default.post(name: .init("AerialNowPlayingArtwork"), object: nil)
         }
@@ -707,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var current: String?
     /// What we last wrote to the native store; anything else there came from System Settings.
     var lastWritten: String?
-    var rotateTimer: Timer?
+    let rotation = RotationTimer()
     private var engineWritten: UInt64 = 0
     private var engineLastWrote = Date.distantPast
     /// Switching restarts the engine, which would leave a half-finished file behind for good.
@@ -728,7 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if Date().timeIntervalSince(self.lastUIUpdate) < 0.25 && self.downloader.isBusy { return }
                 self.lastUIUpdate = Date()
                 self.updateIcon()
-                self.progressView.update(self.downloader)
+                if self.progressView.window != nil { self.progressView.update(self.downloader) }   // menu is open
             }
         }
 
@@ -762,6 +838,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKeys.register(keyCode: kVK_ANSI_R, id: 3) { [weak self] in self?.toggleRepeat() }
 
         nowPlaying.onToggle = { [weak self] in self?.togglePause() }
+        nowPlaying.onSetPaused = { [weak self] paused in
+            guard let self, paused != self.pausedByUser else { return }
+            self.togglePause()
+        }
         nowPlaying.onNext = { [weak self] in self?.nextVideo() }
         nowPlaying.onRepeat = { [weak self] on in
             guard let self, on != self.repeatOne else { return }
@@ -779,8 +859,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard downloader.isBusy else { return .terminateNow }
         downloader.saveQueue()
+        guard downloader.isBusy else { downloader.suspendForQuit {}; return .terminateNow }
         downloader.suspendForQuit { NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
@@ -819,7 +899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               let id = NativeWallpaper.currentDesktopAsset(), id != lastWritten else { return }
         // Changed in System Settings: go along with it.
         lastWritten = id
-        rotateTimer?.invalidate()
+        rotation.cancel()
         if id.hasPrefix("shuffle") {
             // Shuffle picked in System Settings: let macOS shuffle (it keeps playing via our
             // idle assertion). Next Aerial / Category take over again when used.
@@ -850,6 +930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !NativeWallpaper.set(id) { NSLog("AerialDesktop: could not write wallpaper store") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [self] in
                 switching = false
+                agentPID = 0            // the restart was ours, so tick() shouldn't react to it
                 player.take()
             }
         }
@@ -858,7 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func apply(_ sel: Selection, restart: Bool = true) {
         selection = sel
         defaults.set(sel.key, forKey: "selection")
-        rotateTimer?.invalidate()
+        rotation.cancel()
         // macOS's own shuffle ignores "skip" requests, so we always do the shuffling:
         // set one specific aerial, then move to the next when its video ends.
         if restart || current == nil || !catalog.videos(for: sel).map(assetID).contains(current!) {
@@ -879,16 +960,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func scheduleRotation() {
-        rotateTimer?.invalidate()
+        rotation.cancel()
         guard let id = current, !repeatOne else { return }
-        Task { @MainActor in
+        rotation.schedule(after: {
             let secs = (try? await AVURLAsset(url: videoURL(id)).load(.duration).seconds) ?? 300
-            rotateTimer = Timer.scheduledTimer(withTimeInterval: max(60, secs.isFinite ? secs : 300), repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, !self.locked, !self.asleep, !self.pausedByUser, !self.engineIsDownloading else { self?.scheduleRotation(); return }
-                    self.playNext()
-                }
-            }
+            return max(60, secs.isFinite ? secs : 300)
+        }) { [weak self] in
+            guard let self else { return }
+            if self.locked || self.asleep || self.pausedByUser || self.engineIsDownloading { self.scheduleRotation() }
+            else { self.playNext() }
         }
     }
 
@@ -995,9 +1075,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(m, "Cancel Downloads", #selector(cancelDownloads), "")
             m.addItem(.separator())
         }
-        if downloader.pausedForSpace {
-            for line in ["Downloads paused: disk almost full",
-                         "\(downloader.pending.count) waiting · resumes when \(gb(downloadReserve))+ is free"] {
+        if downloader.pausedForSpace || downloader.waitingForNetwork {
+            let lines = downloader.pausedForSpace
+                ? ["Downloads paused: disk almost full",
+                   "\(downloader.pending.count) waiting · resumes when \(gb(downloadReserve))+ is free"]
+                : ["Waiting for the connection…",
+                   "\(downloader.pending.count) waiting · continues by itself"]
+            for line in lines {
                 let i = NSMenuItem(title: line, action: nil, keyEquivalent: ""); i.isEnabled = false; m.addItem(i)
             }
             add(m, "Cancel Downloads", #selector(cancelDownloads), "")
@@ -1074,18 +1158,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func cancelDownloads() { downloader.cancel() }
 
+    private var iconName = ""
     func updateIcon() {
         let name = downloader.isBusy ? "arrow.down.circle"
             : downloader.pausedForSpace ? "externaldrive.badge.exclamationmark"
+            : downloader.waitingForNetwork ? "wifi.exclamationmark"
             : (pausedByUser ? "pause.rectangle" : "play.tv")
-        statusItem?.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "Aerial Desktop")
+        guard name != iconName, let button = statusItem?.button else { return }   // called often; redrawing isn't free
+        iconName = name
+        button.image = NSImage(systemSymbolName: name, accessibilityDescription: "Aerial Desktop")
     }
 
     // While you're away the rotation clock stops, so the wallpaper doesn't change the moment
     // you come back; the aerial gets a full play after unlock before the next one.
-    @objc func didLock() { locked = true; rotateTimer?.invalidate(); updatePlaying() }
+    @objc func didLock() { locked = true; rotation.cancel(); updatePlaying() }
     @objc func didUnlock() { locked = false; scheduleRotation(); updatePlaying() }
-    @objc func didSleep() { asleep = true; rotateTimer?.invalidate(); updatePlaying() }
+    @objc func didSleep() { asleep = true; rotation.cancel(); updatePlaying() }
     @objc func didWake() { asleep = false; if !locked { scheduleRotation() }; updatePlaying() }
 }
 

@@ -43,6 +43,11 @@ To switch aerials, the app writes the choice to the wallpaper store
 (`~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`), then restarts
 `WallpaperAgent`. macOS's own settings call for this only works for System Settings.
 
+macOS tags each aerial it downloads with two extended attributes, `SourceURL` and `LastETag`,
+and downloads a video again if its `SourceURL` isn't the one in the catalog. The app sets the
+same tags on everything it downloads, and doesn't switch aerials by itself while the engine
+is downloading, because restarting the engine leaves the unfinished file behind.
+
 `WallpaperShim/` contains a hand-written Swift interface and link stub for the few
 private calls the app makes. `build.sh` regenerates the stub from your Mac's framework.
 
@@ -81,6 +86,14 @@ osascript -l JavaScript -e '$.NSDistributedNotificationCenter.defaultCenter.post
 - Switching to a specific aerial briefly restarts the wallpaper engine, so the desktop
   may flicker.
 - Playing 4K video all the time uses some GPU and battery.
+
+## If you used a version from before December 21, 2026
+
+Older versions didn't set those tags, so macOS kept downloading the same aerials again and
+left unfinished files behind, tens of gigabytes in one case. Update the app first (it tags
+the aerials you already have), then delete the leftover `CFNetworkDownload_*.tmp` files in
+`~/Library/Containers/com.apple.wallpaper.extension.aerials/Data/tmp`. macOS protects that
+folder, so your terminal app needs Full Disk Access while you do this. Turn it off afterwards.
 
 ## Uninstall
 

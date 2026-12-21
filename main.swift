@@ -41,6 +41,50 @@ func freeSpace() -> Int64 {
 /// aerials you already have (it marks them purgeable and removes them when space runs low).
 let downloadReserve: Int64 = 15_000_000_000
 
+// MARK: - Tags macOS keeps on each aerial
+
+/// macOS tags every aerial it downloads with the URL it came from. If the tag is missing, or
+/// isn't the catalog's URL, it downloads the video again each time that aerial is in use.
+/// Anything we put in its folder has to carry the same tags.
+enum DownloadTags {
+    static func source(of file: URL) -> String? {
+        let size = getxattr(file.path, "SourceURL", nil, 0, 0, 0)
+        guard size > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard getxattr(file.path, "SourceURL", &bytes, size, 0, 0) == size else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    @discardableResult
+    static func write(source: String, etag: String?, to file: URL) -> Bool {
+        func set(_ name: String, _ value: String) -> Bool {
+            let bytes = Array(value.utf8)
+            return setxattr(file.path, name, bytes, bytes.count, 0, 0) == 0
+        }
+        if let etag, !set("LastETag", etag) { return false }
+        return set("SourceURL", source)
+    }
+}
+
+/// Bytes macOS's aerial engine has written to disk so far. It writes nothing while it only
+/// plays, so a rising number means it is downloading.
+func engineBytesWritten() -> UInt64 {
+    var pids = [pid_t](repeating: 0, count: 8192)
+    let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    var total: UInt64 = 0
+    for pid in pids.prefix(Int(max(0, count))) {
+        var name = [CChar](repeating: 0, count: 64)
+        proc_name(pid, &name, UInt32(name.count))
+        guard String(cString: name) == "WallpaperAerialsExtension" else { continue }
+        var info = rusage_info_v2()
+        let ok = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) }
+        }
+        if ok == 0 { total += info.ri_diskio_byteswritten }
+    }
+    return total
+}
+
 // MARK: - Apple's aerial catalog
 
 struct Group { let id: String; let name: String; let order: Int }
@@ -65,6 +109,8 @@ final class Catalog {
     var downloaded: Set<String> = []
     /// Aerials that were on this Mac and have since been deleted (macOS purges them for space).
     var removed: Set<String> = Set(defaults.stringArray(forKey: "removedAerials") ?? [])
+    /// Downloaded aerials macOS would download again if we played them (see DownloadTags).
+    var outdated: Set<String> = []
 
     init() { load() }
 
@@ -113,13 +159,43 @@ final class Catalog {
             categories.append(Category(group: Group(id: id, name: text(c["localizedNameKey"]), order: c["preferredOrder"] as? Int ?? 0), places: places))
         }
         categories.sort { $0.group.order < $1.group.order }
+        findOutdated()
     }
+
+    func findOutdated() {
+        outdated = downloaded.filter { id in
+            guard let url = assets[id]?.url else { return false }
+            return DownloadTags.source(of: videoURL(id)) != url.absoluteString
+        }
+    }
+
+    /// Tag aerials saved without tags by older versions of this app, once Apple's server
+    /// confirms the file is the one it serves now. The rest stay outdated.
+    func repairTags(then: @escaping () -> Void) {
+        let g = DispatchGroup()
+        for id in outdated {
+            let file = videoURL(id)
+            guard let url = assets[id]?.url,
+                  let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { continue }
+            var r = URLRequest(url: url); r.httpMethod = "HEAD"
+            g.enter()
+            URLSession.shared.dataTask(with: r) { _, resp, _ in
+                if let h = resp as? HTTPURLResponse, h.statusCode == 200, h.expectedContentLength == Int64(size) {
+                    DownloadTags.write(source: url.absoluteString, etag: h.value(forHTTPHeaderField: "ETag"), to: file)
+                }
+                g.leave()
+            }.resume()
+        }
+        g.notify(queue: .main) { self.findOutdated(); then() }
+    }
+
+    func needsDownload(_ id: String) -> Bool { !downloaded.contains(id) || outdated.contains(id) }
 
     func members(of group: String?) -> [Asset] {
         guard let group else { return Array(assets.values) }
         return assets.values.filter { $0.groups.contains(group) }
     }
-    func missing(in group: String?) -> [Asset] { members(of: group).filter { !downloaded.contains($0.id) && $0.url != nil } }
+    func missing(in group: String?) -> [Asset] { members(of: group).filter { needsDownload($0.id) && $0.url != nil } }
 
     func videos(for sel: Selection) -> [URL] {
         let all = allVideos()
@@ -225,6 +301,7 @@ func formatDuration(_ secs: Double) -> String {
 final class Downloader: NSObject, URLSessionDownloadDelegate {
     var pending: [Asset] = []
     var active: Asset?
+    private var savedActive = false     // the active file made it into macOS's folder
     var done = 0, failedCount = 0, total = 0
     var failed: [Asset] = []
     var retryRound = 0
@@ -346,7 +423,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             return
         }
         pausedForSpace = false; spaceTimer?.invalidate()
-        active = a; written = 0; expected = size(of: a); lastSample = nil
+        active = a; savedActive = false; written = 0; expected = size(of: a); lastSample = nil
         if defaults.string(forKey: "resumeID") == a.id, let data = try? Data(contentsOf: resumeDataURL) {
             task = session.downloadTask(withResumeData: data)      // pick up where we left off
         } else {
@@ -380,11 +457,17 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        guard let a = active, status == 200 || status == 206 else { return }
+        guard let a = active, let source = a.url, status == 200 || status == 206 else { return }
+        // Tag it first, so macOS never sees an untagged file (it would download it again).
+        let etag = (downloadTask.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
+        guard DownloadTags.write(source: source.absoluteString, etag: etag, to: location) else {
+            NSLog("AerialDesktop: could not tag \(a.name), not saving it"); return
+        }
         let dest = videoURL(a.id)
         try? fm.removeItem(at: dest)
         if (try? fm.moveItem(at: location, to: dest)) != nil {
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+            savedActive = true
             onFinished?(a)
         }
     }
@@ -392,7 +475,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError error: Error?) {
         guard t === task, let a = active else { return }
         written = 0
-        if fm.fileExists(atPath: videoURL(a.id).path) {
+        if savedActive {
             done += 1
             doneBytes += size(of: a)
             if retryRound > 0 { failedCount = max(0, failedCount - 1) }   // a retry worked
@@ -625,6 +708,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// What we last wrote to the native store; anything else there came from System Settings.
     var lastWritten: String?
     var rotateTimer: Timer?
+    private var engineWritten: UInt64 = 0
+    private var engineLastWrote = Date.distantPast
+    /// Switching restarts the engine, which would leave a half-finished file behind for good.
+    var engineIsDownloading: Bool { Date().timeIntervalSince(engineLastWrote) < 15 }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -667,7 +754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        downloader.fetchSizes(catalog.missing(in: nil)) {}
+        catalog.repairTags { [weak self] in self?.downloader.fetchSizes(catalog.missing(in: nil)) {} }
 
         // Shortcuts that work anywhere: ⌃⌥⌘N = Next Aerial, ⌃⌥⌘P = Pause / Resume, ⌃⌥⌘R = Repeat.
         hotKeys.register(keyCode: kVK_ANSI_N, id: 1) { [weak self] in self?.nextVideo() }
@@ -687,7 +774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Continue downloads that were running when the app last quit.
         let saved = (defaults.stringArray(forKey: "downloadQueue") ?? [])
-            .compactMap { catalog.assets[$0] }.filter { !catalog.downloaded.contains($0.id) }
+            .compactMap { catalog.assets[$0] }.filter { catalog.needsDownload($0.id) }
         if !saved.isEmpty { downloader.fetchSizes(saved) { [weak self] in self?.downloader.enqueue(saved) } }
     }
 
@@ -722,6 +809,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.wallpaper.agent").first?.processIdentifier ?? 0
         if pid != 0 && agentPID != 0 && pid != agentPID && !switching { player.renew(after: 1) }
         agentPID = pid
+        let bytes = engineBytesWritten()
+        if bytes > engineWritten + 100_000 { engineLastWrote = Date() }
+        engineWritten = bytes
         if !switching { player.take() }
         refreshNowPlaying()
 
@@ -781,7 +871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Next aerial within the chosen category/place (we do the shuffling).
     func playNext() {
         guard !switching else { return }
-        let pool = catalog.videos(for: selection).map(assetID).filter { $0 != current }
+        let pool = catalog.videos(for: selection).map(assetID).filter { $0 != current && !catalog.outdated.contains($0) }
         guard let id = pool.randomElement() ?? current else { return }
         current = id
         setNative(id)
@@ -795,7 +885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let secs = (try? await AVURLAsset(url: videoURL(id)).load(.duration).seconds) ?? 300
             rotateTimer = Timer.scheduledTimer(withTimeInterval: max(60, secs.isFinite ? secs : 300), repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.locked, !self.asleep, !self.pausedByUser else { self?.scheduleRotation(); return }
+                    guard let self, !self.locked, !self.asleep, !self.pausedByUser, !self.engineIsDownloading else { self?.scheduleRotation(); return }
                     self.playNext()
                 }
             }
@@ -975,7 +1065,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func startDownload(_ ids: [String]) {
-        let assets = ids.compactMap { catalog.assets[$0] }.filter { !catalog.downloaded.contains($0.id) }
+        let assets = ids.compactMap { catalog.assets[$0] }.filter { catalog.needsDownload($0.id) }
         downloader.fetchSizes(assets) { [self] in
             // Whatever fits downloads now; the rest waits until there's room (see downloadReserve).
             downloader.enqueue(assets)

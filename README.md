@@ -8,28 +8,53 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
 
 - **Live aerials on the desktop.** The native wallpaper keeps playing while you work, and
   pauses while the screen is locked or asleep (macOS plays the lock screen itself).
-- **Now Playing** shows the aerial's name and category, for example "South Africa · Earth".
-- **Next Aerial** switches to another aerial.
-- **Category** shuffles all aerials, or one category or place (Landscape → Yosemite, and so
-  on), using Apple's own catalog.
+- **A picture of what's playing** at the top of the menu, with its name, category and when the
+  next one comes.
+- **Next Aerial** and **Previous Aerial**. Shuffling gives every aerial a turn before one
+  comes back.
+- **Pick an Aerial** shows every aerial on your Mac with its picture, so you can choose exactly
+  the one you want.
+- **Category** shuffles all aerials, your favorites, or one category or place (Landscape →
+  Yosemite, and so on), using Apple's own catalog.
+- **Favorite** and **Never Show This One** for the aerial on screen. Hidden ones are left out
+  of shuffling and downloads, and can be brought back under Category → Hidden.
+- **Match the Time of Day** (in Options) picks bright aerials by day, dark ones at night, and
+  in-between ones around sunrise and sunset. It works out daylight from your time zone's main
+  city, and night or day from Apple's names and thumbnails. Nothing leaves your Mac, and it
+  doesn't ask for your location.
+- **Change Aerial** (in Options): when the video ends, every 30 minutes, every hour, every 3
+  hours or once a day.
 - **Download Aerials** downloads missing aerials from Apple's aerial server, by category or
   place. While downloading, the menu shows live progress bars for the current file and the
-  whole queue, with speed and time left. Downloads continue after the app quits or the Mac
-  restarts, picking up partway through the current file, and failed downloads are retried.
+  whole queue, with speed and time left. Downloads continue after the app quits, crashes or
+  the Mac restarts, picking up partway through the current file. Failed ones are retried.
   - **Disk space:** macOS marks aerials as purgeable and deletes them when the disk runs low.
-    So downloads pause (keeping the queue) whenever they would leave less than 15 GB really
-    free, and resume by themselves once there's room. The free-space figure is real free
+    So downloads pause (keeping the queue) whenever there would be less than 15 GB really
+    free, also when something else fills the disk, and resume by themselves once there's room. The free-space figure is real free
     space, not macOS's "available" number, which counts purgeable aerials as free.
   - **Removed aerials:** the menu shows how many aerials macOS has deleted since they were
     on this Mac, with a **Download Removed Again** item.
 - **Repeat This Aerial** keeps the current aerial looping instead of moving on when its
-  video ends. Next Aerial still switches, and the new one repeats. It needs a specific
-  aerial on screen, so with macOS's own Shuffle All, press Next first.
+  video ends. Next Aerial still switches, and the new one repeats.
 - **Show on Lock Screen** puts the aerial in macOS's Now Playing controls (lock screen and
-  Control Center): its name, Repeat On/Off, a still from the video, and ⏯ (pause/resume)
-  and ⏭ (Next Aerial). While nothing else is playing, the keyboard's play key controls it too.
-- **Pause / Resume**
-- Follows changes you make in **System Settings → Wallpaper**.
+  Control Center): its name, Repeat On/Off, a still from the video, ⏯ (pause/resume), and
+  ⏮ and ⏭ (Previous and Next Aerial). While nothing else is playing, the keyboard's play key controls it too.
+- **Pause / Resume**, **Pause on Battery** and **Open at Login**.
+- Follows changes you make in **System Settings → Wallpaper**. If you choose a photo or a
+  color, the app stands by and leaves it alone.
+
+## When something goes wrong
+
+- **The wallpaper freezes:** the app notices within about half a minute and starts it again.
+- **A macOS update drops something the app needs:** the app still opens, and its menu says so.
+- **macOS deletes the aerial that's on screen** to free space: the app moves on to another one.
+- **macOS is downloading an aerial itself:** switching waits until that's done, because it
+  restarts macOS's engine and would leave the unfinished file behind for good.
+- To see what the app has been doing:
+
+```bash
+/usr/bin/log show --last 1d --predicate 'subsystem == "local.aerialdesktop"' --style compact
+```
 
 ## How it works
 
@@ -45,8 +70,9 @@ To switch aerials, the app writes the choice to the wallpaper store
 
 macOS tags each aerial it downloads with two extended attributes, `SourceURL` and `LastETag`,
 and downloads a video again if its `SourceURL` isn't the one in the catalog. The app sets the
-same tags on everything it downloads, and doesn't switch aerials by itself while the engine
-is downloading, because restarting the engine leaves the unfinished file behind.
+same tags on everything it downloads. Unfinished files are kept in
+`~/Library/Application Support/Aerial Desktop/Unfinished`, and only complete videos are moved
+into macOS's folder.
 
 `WallpaperShim/` contains a hand-written Swift interface and link stub for the few
 private calls the app makes. `build.sh` regenerates the stub from your Mac's framework.
@@ -67,6 +93,7 @@ These work in any app:
 | Shortcut | Action |
 |---|---|
 | Control-Option-Command-N (⌃⌥⌘N) | Next Aerial |
+| Control-Option-Command-B (⌃⌥⌘B) | Previous Aerial (back) |
 | Control-Option-Command-P (⌃⌥⌘P) | Pause / Resume |
 | Control-Option-Command-R (⌃⌥⌘R) | Repeat This Aerial on / off |
 
@@ -79,10 +106,20 @@ osascript -l JavaScript -e '$.NSDistributedNotificationCenter.defaultCenter.post
 
 `local.aerialdesktop.downloadMissing` starts downloading every missing aerial.
 
+## Tests
+
+```bash
+tests/run.sh          # everything, in well under a minute
+tests/run.sh app      # one group
+```
+
+They run the app's real code in a sandbox with a stand-in for Apple's server, and never touch
+your wallpaper, settings or aerials.
+
 ## Caveats
 
 - This relies on private Apple APIs, which may change in any macOS update. If they do,
-  the wallpaper falls back to normal behavior (a still frame between locks).
+  the menu says so, and the wallpaper falls back to normal behavior (a still frame between locks).
 - Switching to a specific aerial briefly restarts the wallpaper engine, so the desktop
   may flicker.
 - Playing 4K video all the time uses some GPU and battery.
@@ -97,8 +134,10 @@ folder, so your terminal app needs Full Disk Access while you do this. Turn it o
 
 ## Uninstall
 
-Quit the app from its menu, then delete `~/Applications/Aerial Desktop.app` and
-`~/Library/LaunchAgents/local.aerialdesktop.plist`.
+Quit the app from its menu, then delete `~/Applications/Aerial Desktop.app`,
+`~/Library/Application Support/Aerial Desktop` and
+`~/Library/LaunchAgents/local.aerialdesktop.plist`. The wallpaper stays on the last aerial. To
+get macOS's own shuffle back, choose one in System Settings → Wallpaper.
 
 Aerial videos and names belong to Apple. This project doesn't include any of them; it
 uses the ones macOS manages on your Mac.

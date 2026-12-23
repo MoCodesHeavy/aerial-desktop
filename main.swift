@@ -285,7 +285,10 @@ let supportDir: URL = {
     try? fm.createDirectory(at: d, withIntermediateDirectories: true)
     return d
 }()
-let resumeDataURL = supportDir.appendingPathComponent("resume.data")
+/// Notes for continuing files that were cut off, one per aerial. On disk, so they survive quitting,
+/// a crash or a restart. The parts themselves sit in the temp folder, where nobody else cleans
+/// them up, so each one has to be either continued or discarded.
+let partsDir = supportDir.appendingPathComponent("Unfinished")
 
 func formatBytes(_ b: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
@@ -331,8 +334,6 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     var firstNetworkDelay: Double = 5      // doubles up to a minute while the connection stays down
     private lazy var networkDelay = firstNetworkDelay
     private var networkTimer: Timer?
-    /// Resume data of files that were cut off, so they continue instead of starting over.
-    private var partial: [String: Data] = [:]
 
     var isBusy: Bool { active != nil }
     var progress: Double { expected > 0 ? Double(written) / Double(expected) : 0 }
@@ -380,9 +381,8 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     func cancel() {
         task?.cancel(); task = nil
         pending = []; active = nil; failed = []
-        partial = [:]
+        discardParts()
         stopWaiting()
-        try? fm.removeItem(at: resumeDataURL)
         resetCounters()
         saveQueue()
         onUpdate?()
@@ -407,18 +407,73 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
 
     /// Called when the app quits: keep what's downloaded so far of the current file.
     func suspendForQuit(_ completion: @escaping () -> Void) {
-        func save(_ data: Data?, _ id: String) {
-            if let data, (try? data.write(to: resumeDataURL)) != nil { defaults.set(id, forKey: "resumeID") }
-        }
-        guard let t = task, let a = active else {
-            if let next = pending.first { save(partial[next.id], next.id) }
-            return completion()
-        }
+        guard let t = task, let a = active else { return completion() }
         task = nil
         t.cancel { data in
-            save(data, a.id)
-            DispatchQueue.main.async { completion() }
+            DispatchQueue.main.async { self.savePart(data, a); completion() }
         }
+    }
+
+    // MARK: files that were cut off
+
+    private func savePart(_ data: Data?, _ a: Asset) {
+        guard let data else { return }
+        try? fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
+        try? data.write(to: partsDir.appendingPathComponent(a.id), options: .atomic)
+    }
+
+    /// The part a note belongs to, if it's still in the temp folder, and whether all of it is there.
+    /// (The note is a keyed archive that names the file. There's no public way to ask for it.)
+    private func part(of note: Data) -> (file: URL, intact: Bool)? {
+        guard let u = try? NSKeyedUnarchiver(forReadingFrom: note) else { return nil }
+        u.requiresSecureCoding = false
+        let info = u.decodeObject(forKey: "NSKeyedArchiveRootObjectKey") as? [String: Any]
+        guard let name = info?["NSURLSessionResumeInfoTempFileName"] as? String,
+              name.hasPrefix("CFNetworkDownload_"), !name.contains("/") else { return nil }
+        let file = fm.temporaryDirectory.appendingPathComponent(name)
+        guard let size = fileSize(file) else { return nil }
+        let received = (info?["NSURLSessionResumeBytesReceived"] as? NSNumber)?.int64Value
+        return (file, received.map { size >= $0 } ?? false)
+    }
+
+    private func fileSize(_ file: URL) -> Int64? {
+        ((try? fm.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.int64Value
+    }
+
+    /// A download that picks up where this file was cut off, if there's a usable part of it.
+    private func continuePart(_ a: Asset) -> URLSessionDownloadTask? {
+        let note = partsDir.appendingPathComponent(a.id)
+        guard let data = try? Data(contentsOf: note) else { return nil }
+        try? fm.removeItem(at: note)
+        // Without the part, the system would fetch only the rest and call that the whole file.
+        guard let part = part(of: data) else { return nil }
+        let t = session.downloadTask(withResumeData: data)
+        guard part.intact, t.originalRequest?.url == a.url else {      // damaged, or Apple replaced the file
+            t.cancel(); try? fm.removeItem(at: part.file)
+            return nil
+        }
+        return t
+    }
+
+    /// Delete the parts of files that won't be continued. (The system never does: cancelling a
+    /// continued download leaves its part in the temp folder.)
+    func discardParts(except keep: [Asset] = []) {
+        adoptOldPart()
+        let keep = Set(keep.map(\.id))
+        for id in (try? fm.contentsOfDirectory(atPath: partsDir.path)) ?? [] where !keep.contains(id) {
+            let note = partsDir.appendingPathComponent(id)
+            if let data = try? Data(contentsOf: note), let part = part(of: data) { try? fm.removeItem(at: part.file) }
+            try? fm.removeItem(at: note)
+        }
+    }
+
+    /// Versions before December 22, 2026 kept a single note, in another place.
+    private func adoptOldPart() {
+        guard let id = defaults.string(forKey: "resumeID") else { return }
+        let old = supportDir.appendingPathComponent("resume.data")
+        try? fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
+        try? fm.moveItem(at: old, to: partsDir.appendingPathComponent(id))
+        defaults.removeObject(forKey: "resumeID")
     }
 
     // MARK: queue
@@ -451,14 +506,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             return
         }
         active = a; savedActive = false; written = 0; expected = size(of: a); lastSample = nil
-        let fromLastRun = defaults.string(forKey: "resumeID") == a.id ? try? Data(contentsOf: resumeDataURL) : nil
-        if let data = partial.removeValue(forKey: a.id) ?? fromLastRun {
-            task = session.downloadTask(withResumeData: data)      // pick up where we left off
-        } else {
-            task = session.downloadTask(with: a.url!)
-        }
-        defaults.removeObject(forKey: "resumeID")
-        try? fm.removeItem(at: resumeDataURL)
+        task = continuePart(a) ?? session.downloadTask(with: a.url!)
         task?.resume()
         saveQueue()
         onUpdate?()
@@ -485,8 +533,13 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        defer { try? fm.removeItem(at: location) }      // if it's still there: the system doesn't always
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
         guard let a = active, let source = a.url, status == 200 || status == 206 else { return }
+        // Only a complete file may reach macOS's folder. Otherwise it counts as failed and is retried.
+        if let whole = wholeSize(downloadTask.response), fileSize(location) != whole {
+            NSLog("AerialDesktop: \(a.name) arrived incomplete, not saving it"); return
+        }
         // Tag it first, so macOS never sees an untagged file (it would download it again).
         let etag = (downloadTask.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
         guard DownloadTags.write(source: source.absoluteString, etag: etag, to: location) else {
@@ -501,6 +554,15 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    /// The size the server gives for the whole file, also when it only sent the rest of it.
+    private func wholeSize(_ response: URLResponse?) -> Int64? {
+        guard let h = response as? HTTPURLResponse else { return nil }
+        if h.statusCode == 206 {
+            return h.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int64($0) }
+        }
+        return h.expectedContentLength > 0 ? h.expectedContentLength : nil
+    }
+
     func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError error: Error?) {
         guard t === task, let a = active else { return }
         task = nil
@@ -512,7 +574,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
             // The connection dropped (or the Mac slept). That isn't the file's fault, and the next
             // file would fail too, so keep the whole queue and try again in a moment.
             NSLog("AerialDesktop: connection problem at \(a.name): \(error.localizedDescription)")
-            partial[a.id] = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+            savePart((error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data, a)
             // Continue the same file, unless it got nothing this time: then let another go first.
             pending.insert(a, at: written > 0 ? 0 : pending.count)
             active = nil
@@ -855,12 +917,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Continue downloads that were running when the app last quit.
         let saved = (defaults.stringArray(forKey: "downloadQueue") ?? [])
             .compactMap { catalog.assets[$0] }.filter { catalog.needsDownload($0.id) }
+        downloader.discardParts(except: saved)
         if !saved.isEmpty { downloader.fetchSizes(saved) { [weak self] in self?.downloader.enqueue(saved) } }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         downloader.saveQueue()
-        guard downloader.isBusy else { downloader.suspendForQuit {}; return .terminateNow }
+        guard downloader.isBusy else { return .terminateNow }
         downloader.suspendForQuit { NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }

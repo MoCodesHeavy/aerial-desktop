@@ -26,7 +26,47 @@ let defaults = UserDefaults.standard
 
 /// Readable in Console and with `log show` (NSLog's text shows up there as <private>).
 let logger = Logger(subsystem: "local.aerialdesktop", category: "app")
-func logLine(_ text: String) { logger.notice("\(text, privacy: .public)") }
+func logLine(_ text: String) {
+    logger.notice("\(text, privacy: .public)")
+    LogFile.add(text)
+}
+
+/// The same lines in a file of our own: macOS sometimes drops an app's lines from its log within
+/// days, and then there's nothing to look at when something went wrong. Stays under 300 KB.
+enum LogFile {
+    static let url = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Aerial Desktop/log.txt")
+    static var limit = 300_000
+    private static let queue = DispatchQueue(label: "local.aerialdesktop.log")
+    private static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private static var last = (text: "", at: Date.distantPast)
+
+    static func add(_ text: String) {
+        queue.sync {
+            // The same problem over and over would push out everything else.
+            if text == last.text && Date().timeIntervalSince(last.at) < 600 { return }
+            last = (text, Date())
+            let line = Data("\(time.string(from: Date()))  \(text)\n".utf8)
+            guard let file = try? FileHandle(forWritingTo: url), let size = try? file.seekToEnd() else {
+                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? line.write(to: url)
+                return
+            }
+            try? file.write(contentsOf: line)
+            try? file.close()
+            // Too long: keep the newer half, from the start of a line.
+            if size > UInt64(limit), let all = try? Data(contentsOf: url) {
+                let half = all.suffix(limit / 2)
+                try? Data(half.drop { $0 != 10 }.dropFirst()).write(to: url, options: .atomic)
+            }
+        }
+    }
+}
 
 /// The one private call the app can't do without. The framework is linked weakly, so if a macOS
 /// update removes the call, the app still opens and can say so, instead of crashing at launch.
@@ -113,6 +153,16 @@ enum Engine {
     /// file behind for good, so the app checks this first.
     static func isDownloading(_ pids: [pid_t] = pids()) -> Bool {
         pids.contains { openFiles($0).contains { $0.contains("/CFNetworkDownload_") } }
+    }
+
+    /// How much of its downloads is there so far; nil if there are none.
+    static func downloadedSoFar() -> Int64? {
+        let parts = pids().flatMap(openFiles).filter { $0.contains("/CFNetworkDownload_") }
+        guard !parts.isEmpty else { return nil }
+        return parts.reduce(0) { sum, path in
+            var info = stat()
+            return stat(path, &info) == 0 ? sum + Int64(info.st_size) : sum
+        }
     }
 
     /// The aerial that is really on screen, also when macOS does its own shuffling.
@@ -312,7 +362,9 @@ final class Catalog {
     func load() {
         downloaded = Set(allVideos().map(assetID))
         var seen = Set(defaults.stringArray(forKey: "seenAerials") ?? [])
-        removed.formUnion(seen.subtracting(downloaded))
+        let gone = seen.subtracting(downloaded).subtracting(removed)
+        if !gone.isEmpty { logLine("\(gone.count) aerials are gone, probably removed by macOS (\(gb(freeSpace())) free)") }
+        removed.formUnion(gone)
         removed.subtract(downloaded)            // downloaded again
         seen.formUnion(downloaded)
         seen.subtract(removed)
@@ -1091,11 +1143,12 @@ final class HotKeys {
 
 // MARK: - Stills
 
-/// A picture of the aerial that's playing, for the menu and the lock screen. Only the latest is kept.
+/// A picture of the aerial that's playing, for the menu and Control Center. Only the latest is kept.
 @MainActor
 final class Stills {
     private var latest: (id: String, image: NSImage)?
     private var loading: String?
+    private var failed = (id: "", at: Date.distantPast)
     var onLoad: (() -> Void)?
 
     func image(of id: String?) -> NSImage? {
@@ -1106,13 +1159,15 @@ final class Stills {
     }
 
     private func load(_ id: String) {
-        guard loading != id else { return }
+        guard loading != id, failed.id != id || Date().timeIntervalSince(failed.at) > 600 else { return }
         loading = id
         Task { @MainActor in
             let gen = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL(id)))
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 640, height: 640)
-            guard let (cg, _) = try? await gen.image(at: CMTime(seconds: 8, preferredTimescale: 600)), loading == id else { return }
+            let made = try? await gen.image(at: CMTime(seconds: 8, preferredTimescale: 600))
+            guard loading == id else { return }
+            guard let cg = made?.image else { loading = nil; failed = (id, Date()); return }      // try again later
             latest = (id, NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
             loading = nil
             onLoad?()
@@ -1164,10 +1219,11 @@ final class CardView: NSView {
     }
 }
 
-// MARK: - Lock screen / Control Center ("Now Playing")
+// MARK: - Control Center ("Now Playing")
 
-/// Shows the aerial in macOS's Now Playing controls (lock screen, Control Center), with
+/// Shows the aerial in macOS's Now Playing controls (Control Center, Touch Bar), with
 /// Repeat On/Off underneath. ⏯ pauses/resumes, ⏮ and ⏭ are Previous and Next Aerial.
+/// Not on the lock screen: as of macOS 27.4 the Mac's lock screen doesn't show media controls.
 @MainActor
 final class NowPlaying {
     private var lastKey = ""
@@ -1266,7 +1322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pausedByUser = defaults.bool(forKey: "paused")
     /// Keep playing the current aerial instead of moving on when its video ends.
     var repeatOne = defaults.bool(forKey: "repeat")
-    /// Show in the lock screen / Control Center Now Playing controls.
+    /// Show in the Now Playing controls (Control Center, Touch Bar).
     var showNowPlaying = defaults.object(forKey: "nowPlaying") as? Bool ?? true
     var matchDaylight = defaults.bool(forKey: "matchDaylight")
     var pauseOnBattery = defaults.bool(forKey: "pauseOnBattery")
@@ -1368,20 +1424,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         catalog.learnBrightness()
 
         // Shortcuts that work anywhere: ⌃⌥⌘N = Next, ⌃⌥⌘B = Previous (back), ⌃⌥⌘P = Pause / Resume, ⌃⌥⌘R = Repeat.
-        hotKeys.register(keyCode: kVK_ANSI_N, id: 1) { [weak self] in self?.nextVideo() }
-        hotKeys.register(keyCode: kVK_ANSI_P, id: 2) { [weak self] in self?.togglePause() }
-        hotKeys.register(keyCode: kVK_ANSI_R, id: 3) { [weak self] in self?.toggleRepeat() }
-        hotKeys.register(keyCode: kVK_ANSI_B, id: 4) { [weak self] in self?.previousVideo() }
+        hotKeys.register(keyCode: kVK_ANSI_N, id: 1) { [weak self] in self?.pressed("Next", "shortcut"); self?.nextVideo() }
+        hotKeys.register(keyCode: kVK_ANSI_P, id: 2) { [weak self] in self?.pressed("Pause/Resume", "shortcut"); self?.togglePause() }
+        hotKeys.register(keyCode: kVK_ANSI_R, id: 3) { [weak self] in self?.pressed("Repeat", "shortcut"); self?.toggleRepeat() }
+        hotKeys.register(keyCode: kVK_ANSI_B, id: 4) { [weak self] in self?.pressed("Previous", "shortcut"); self?.previousVideo() }
 
-        nowPlaying.onToggle = { [weak self] in self?.togglePause() }
+        nowPlaying.onToggle = { [weak self] in self?.pressed("Pause/Resume", "media controls"); self?.togglePause() }
         nowPlaying.onSetPaused = { [weak self] paused in
             guard let self, paused != self.pausedByUser else { return }
+            self.pressed(paused ? "Pause" : "Resume", "media controls")
             self.togglePause()
         }
-        nowPlaying.onNext = { [weak self] in self?.nextVideo() }
-        nowPlaying.onPrevious = { [weak self] in self?.previousVideo() }
+        nowPlaying.onNext = { [weak self] in self?.pressed("Next", "media controls"); self?.nextVideo() }
+        nowPlaying.onPrevious = { [weak self] in self?.pressed("Previous", "media controls"); self?.previousVideo() }
         nowPlaying.onRepeat = { [weak self] on in
             guard let self, on != self.repeatOne else { return }
+            self.pressed("Repeat", "media controls")
             self.toggleRepeat()
         }
         refreshNowPlaying()
@@ -1393,7 +1451,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !saved.isEmpty { downloader.fetchSizes(saved) { [weak self] in self?.downloader.enqueue(saved) } }
     }
 
-    func applicationWillTerminate(_ note: Notification) { downloader.suspendForQuit() }
+    func applicationWillTerminate(_ note: Notification) { logLine("quitting"); downloader.suspendForQuit() }
+
+    /// Also shows whether shortcuts and media keys get through while the Mac is locked.
+    private func pressed(_ what: String, _ how: String) { logLine("\(what) pressed (\(how)\(locked ? ", while locked" : ""))") }
 
     // MARK: playing state
 
@@ -1437,7 +1498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if !switching { player.take() }
         checkPlaying()
-        if let id = waitingToShow { show(id) }
+        if let id = waitingToShow { show(id, goingBack: waitingGoesBack) }
         if !locked && !asleep { checkCurrentStillExists() }
         refreshNowPlaying()
         followSystemSettings()
@@ -1456,13 +1517,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// macOS deletes aerials when the disk fills up, also the one on screen.
+    /// Not one that was never there: macOS may still have to download what you pick in System Settings.
     private func checkCurrentStillExists() {
-        guard let id = current, !repeatOne, !switching, waitingToShow == nil, !id.hasPrefix("shuffle"),
-              !fm.fileExists(atPath: videoURL(id).path) else { return }
-        logLine("macOS removed \(catalog.displayName(id)), moving on")
-        catalog.load()
-        playNext()
+        guard let id = current, !switching, waitingToShow == nil, !id.hasPrefix("shuffle") else { return }
+        if fm.fileExists(atPath: videoURL(id).path) { sawFile = id; reportedMissing = nil; return }
+        // Just back at the Mac: don't change the wallpaper right away.
+        guard sawFile == id, Date().timeIntervalSince(backAt) > 60, !macOSIsDownloading() else { return }
+        if reportedMissing != id {
+            reportedMissing = id
+            logLine("macOS removed \(catalog.displayName(id)), moving on")
+            catalog.load()
+        }
+        playNext(orAny: true)
     }
+    private var sawFile: String?, reportedMissing: String?
+    /// When you last unlocked or woke the Mac.
+    var backAt = Date.distantPast
 
     private func followSystemSettings() {
         guard !locked, !switching, Date() > ignoreStoreUntil else { return }
@@ -1500,38 +1570,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var ignoreStoreUntil = Date.distantPast
     /// Next in line, while macOS is busy.
     var waitingToShow: String?
-    private var waitingSince = Date()
+    private var waitingGoesBack = false
+
+    /// A switch that's still waiting would happen just as you unlock, so forget it.
+    private func dropWaiting() {
+        guard waitingToShow != nil else { return }
+        waitingToShow = nil
+        if repeatOne && current == nil {        // Repeat was waiting to take over from macOS's own shuffle
+            repeatOne = false
+            defaults.set(false, forKey: "repeat")
+        }
+    }
+
+    /// How far macOS's own download is; nil if it isn't downloading. (Tests replace this.)
+    var macOSDownload: () -> Int64? = Engine.downloadedSoFar
+    private var lastSize: Int64?, grewAt = 0.0, lookedAt = 0.0
+    var downloadPatience = 1800.0
+
+    /// Is macOS downloading an aerial? One that hasn't moved for half an hour doesn't count.
+    private func macOSIsDownloading() -> Bool {
+        guard let size = macOSDownload() else { lastSize = nil; return false }
+        let now = ProcessInfo.processInfo.systemUptime      // stands still while the Mac sleeps
+        // Only time spent watching counts: a gap says nothing about whether it moved.
+        if size != lastSize || now - lookedAt > 10 { lastSize = size; grewAt = now }
+        lookedAt = now
+        return now - grewAt < downloadPatience
+    }
 
     /// Show this aerial. If macOS is in the middle of a switch or a download, do it right after:
     /// switching restarts its engine, which would cut the download off and leave the rest behind.
     func show(_ id: String, goingBack: Bool = false) {
-        if waitingToShow == nil { waitingSince = Date() }
-        if switching || (Engine.isDownloading() && Date().timeIntervalSince(waitingSince) < 1800) {
+        if switching || macOSIsDownloading() {
             if waitingToShow == nil && !switching { logLine("macOS is downloading, switching when it's done") }
             waitingToShow = id
+            waitingGoesBack = goingBack
             return
         }
         waitingToShow = nil
         guard fm.fileExists(atPath: videoURL(id).path) else { catalog.load(); return playNext() }
+        let before = (current, lastWritten, history, shuffler, shownAt)
+        let wasAway = locked || asleep
+        if goingBack, let i = history.lastIndex(of: id) { history.removeSubrange(i...) }
         if !goingBack, let old = onScreen, old != id { history = (history.filter { $0 != id } + [old]).suffix(50) }
         nowShowing(id)
-        setNative(id)
+        setNative(id) { [self] in       // a download began at the last moment: as if nothing happened, and wait
+            (current, lastWritten, history, shuffler, shownAt) = before
+            saveShowing()
+            scheduleRotation()
+            refreshNowPlaying()
+            // Unless you locked the Mac meanwhile: then it would change around unlocking.
+            if waitingToShow == nil, wasAway || !(locked || asleep) { waitingToShow = id; waitingGoesBack = goingBack }
+        }
     }
 
     private func nowShowing(_ id: String) {
         current = id
+        sawFile = fm.fileExists(atPath: videoURL(id).path) ? id : nil
         shownAt = Date()
         shuffler.showed(id)
+        saveShowing()
+        scheduleRotation()
+    }
+
+    private func saveShowing() {
         defaults.set(shownAt, forKey: "shownAt")
         defaults.set(shuffler.played, forKey: "played")
         defaults.set(history, forKey: "history")
-        scheduleRotation()
     }
 
     /// Point macOS's wallpaper (desktop + lock screen) at `id`.
     /// Order matters: releasing our assertion makes WallpaperAgent save its settings, so we
     /// release first, wait for that save, then write ours and force-restart the agent.
-    private func setNative(_ id: String) {
+    private func setNative(_ id: String, orWait: @escaping () -> Void) {
         guard id != lastWritten, !switching else { return }
         switching = true
         lastWritten = id
@@ -1539,20 +1649,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watchdog.pause()
         player.release()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
+            if macOSIsDownloading() {
+                logLine("macOS just began downloading, switching when it's done")
+                switching = false
+                player.take()
+                return orWait()
+            }
+            logLine("showing \(catalog.displayName(id))")
             let before = try? Data(contentsOf: indexPlist)
             settingsUnreadable = !NativeWallpaper.set(id)
             if settingsUnreadable { logLine("could not change macOS's wallpaper settings") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [self] in
-                if NativeWallpaper.desktop() == .unknown, let before {
-                    logLine("macOS's wallpaper settings can't be read after the change, putting them back")
-                    NativeWallpaper.write(before)
-                }
+                if let before { putBackIfUnreadable(before) }
                 switching = false
                 agentPID = 0            // the restart was ours, so tick() shouldn't react to it
                 player.take()
-                if let next = waitingToShow { show(next) }
+                if let next = waitingToShow { show(next, goingBack: waitingGoesBack) }
             }
         }
+    }
+
+    private func putBackIfUnreadable(_ before: Data) {
+        guard NativeWallpaper.desktop() == .unknown else { return }
+        if macOSIsDownloading() {
+            return DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [self] in putBackIfUnreadable(before) }
+        }
+        logLine("macOS's wallpaper settings can't be read after the change, putting them back")
+        NativeWallpaper.write(before)
     }
 
     func apply(_ sel: Selection, restart: Bool = true) {
@@ -1561,7 +1684,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rotation.cancel()
         // macOS's own shuffle ignores "skip" requests, so we always do the shuffling:
         // set one specific aerial, then move to the next when its video ends.
-        if restart || current == nil || !catalog.videos(for: sel).map(assetID).contains(current!) {
+        let stays = !restart && current.map { id in
+            repeatOne ? fm.fileExists(atPath: videoURL(id).path) : catalog.videos(for: sel).map(assetID).contains(id)
+        } ?? false
+        if !stays {
             playNext()
         } else {
             scheduleRotation()
@@ -1569,9 +1695,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Next aerial within the chosen category/place (we do the shuffling).
-    func playNext() {
+    /// `orAny`: from all of them if there's nothing else in that category.
+    func playNext(orAny: Bool = false) {
         guard desktopIsAerial else { return }
-        var pool = catalog.videos(for: selection).map(assetID).filter { $0 != current && !catalog.outdated.contains($0) }
+        func others(_ sel: Selection) -> [String] {
+            catalog.videos(for: sel).map(assetID).filter { $0 != current && !catalog.outdated.contains($0) }
+        }
+        var pool = others(selection)
+        if pool.isEmpty && orAny { pool = others(.all) }
         if matchDaylight { pool = catalog.fitting(.now(), pool) }
         guard let id = shuffler.next(from: pool) else { return scheduleRotation() }
         show(id)
@@ -1588,7 +1719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return max(60, secs.isFinite ? secs : 300)
         }) { [weak self] in
             guard let self else { return }
-            if self.locked || !self.player.wanted { self.scheduleRotation() } else { self.playNext() }
+            if self.locked || !self.player.wanted || self.waitingToShow != nil { self.scheduleRotation() } else { self.playNext() }
         }
     }
 
@@ -1744,7 +1875,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             i.toolTip = tip
         }
         option("Match the Time of Day", matchDaylight, #selector(toggleDaylight),
-               "Bright aerials by day, dark ones at night, and in-between ones around sunrise and sunset.")
+               "Bright aerials by day, dark ones at night, and in-between ones around sunrise and sunset. Counts whenever a new aerial is picked, so while Repeat is on, the current one stays.")
         let every = NSMenu()
         for (title, secs) in AppDelegate.intervals {
             let i = add(every, title, #selector(setInterval(_:)), "")
@@ -1754,8 +1885,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(submenu("Change Aerial", every))
         m.addItem(.separator())
         option("Pause on Battery", pauseOnBattery, #selector(toggleBattery), "Playing 4K video all the time uses some battery.")
-        option("Show on Lock Screen", showNowPlaying, #selector(toggleNowPlaying),
-               "Shows the aerial, Repeat On/Off, and pause/next buttons in the lock screen and Control Center media controls.")
+        option("Show in Control Center", showNowPlaying, #selector(toggleNowPlaying),
+               "Shows the aerial, Repeat On/Off, and pause/next buttons with the media controls in Control Center and the Touch Bar. The Mac's lock screen doesn't show media controls.")
         option("Open at Login", LoginItem.isOn, #selector(toggleLogin), "Start Aerial Desktop when you log in.")
         return m
     }
@@ -1802,10 +1933,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func previousVideo() {
         guard desktopIsAerial, !switching else { return }
-        while let id = history.popLast() {
-            if id != current, fm.fileExists(atPath: videoURL(id).path) { return show(id, goingBack: true) }
-        }
-        NSSound.beep()
+        guard let id = history.last(where: { $0 != current && fm.fileExists(atPath: videoURL($0).path) }) else { return NSSound.beep() }
+        show(id, goingBack: true)       // takes it off the history once it's on screen
     }
 
     @objc func toggleFavorite(_ sender: NSMenuItem) {
@@ -1865,6 +1994,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let id = onScreen ?? (repeatOne ? "" : nil) else { NSSound.beep(); return }
         repeatOne.toggle()
         defaults.set(repeatOne, forKey: "repeat")
+        logLine(repeatOne ? "repeat on" : "repeat off")
+        if repeatOne && current != nil { waitingToShow = nil }      // keep this one, not the next in line
         if repeatOne && current == nil { show(id) }
         scheduleRotation()          // off: move on when this video ends; on: stay
         refreshNowPlaying()
@@ -1873,6 +2004,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func togglePause() {
         pausedByUser.toggle()
         defaults.set(pausedByUser, forKey: "paused")
+        logLine(pausedByUser ? "paused" : "resumed")
         updatePlaying()
     }
 
@@ -1973,10 +2105,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // While you're away the rotation clock stops, so the wallpaper doesn't change the moment
     // you come back; the aerial gets a full play after unlock before the next one.
-    @objc func didLock() { locked = true; rotation.cancel(); updatePlaying() }
-    @objc func didUnlock() { locked = false; scheduleRotation(); updatePlaying() }
-    @objc func didSleep() { asleep = true; rotation.cancel(); updatePlaying() }
-    @objc func didWake() { asleep = false; if !locked { scheduleRotation() }; updatePlaying() }
+    @objc func didLock() { logLine("locked"); locked = true; rotation.cancel(); dropWaiting(); updatePlaying() }
+    @objc func didUnlock() { logLine("unlocked"); locked = false; backAt = Date(); dropWaiting(); scheduleRotation(); updatePlaying() }
+    @objc func didSleep() { asleep = true; rotation.cancel(); dropWaiting(); updatePlaying() }
+    @objc func didWake() { asleep = false; backAt = Date(); if !locked { scheduleRotation() }; updatePlaying() }
 }
 
 let app = NSApplication.shared

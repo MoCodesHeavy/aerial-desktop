@@ -19,7 +19,8 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
 - **Favorite** and **Never Show This One** for the aerial on screen. Hidden ones are left out
   of shuffling and downloads, and can be brought back under Category → Hidden.
 - **Match the Time of Day** (in Options) picks bright aerials by day, dark ones at night, and
-  in-between ones around sunrise and sunset. It works out daylight from your time zone's main
+  in-between ones around sunrise and sunset. It counts whenever a new aerial is picked, so
+  while Repeat is on, the current one stays. It works out daylight from your time zone's main
   city, and night or day from Apple's names and thumbnails. Nothing leaves your Mac, and it
   doesn't ask for your location.
 - **Change Aerial** (in Options): when the video ends, every 30 minutes, every hour, every 3
@@ -36,7 +37,7 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
     on this Mac, with a **Download Removed Again** item.
 - **Repeat This Aerial** keeps the current aerial looping instead of moving on when its
   video ends. Next Aerial still switches, and the new one repeats.
-- **Show on Lock Screen** puts the aerial in macOS's Now Playing controls (lock screen and
+- **Show in Control Center** puts the aerial in macOS's Now Playing controls (Touch Bar and
   Control Center): its name, Repeat On/Off, a still from the video, ⏯ (pause/resume), and
   ⏮ and ⏭ (Previous and Next Aerial). While nothing else is playing, the keyboard's play key controls it too.
 - **Pause / Resume**, **Pause on Battery** and **Open at Login**.
@@ -50,10 +51,10 @@ the desktop, lock screen and Mission Control Spaces previews all show the same w
 - **macOS deletes the aerial that's on screen** to free space: the app moves on to another one.
 - **macOS is downloading an aerial itself:** switching waits until that's done, because it
   restarts macOS's engine and would leave the unfinished file behind for good.
-- To see what the app has been doing:
+- To see what the app has been doing (switches, pauses, locks, removed aerials, problems):
 
 ```bash
-/usr/bin/log show --last 1d --predicate 'subsystem == "local.aerialdesktop"' --style compact
+tail -50 ~/Library/Application\ Support/Aerial\ Desktop/log.txt
 ```
 
 ## How it works
@@ -118,6 +119,9 @@ your wallpaper, settings or aerials.
 
 ## Caveats
 
+- No controls on the lock screen: the wallpaper plays there, but the Mac's lock screen doesn't
+  show media controls (checked on macOS 27.4), and there is no supported way for an app to add
+  its own.
 - This relies on private Apple APIs, which may change in any macOS update. If they do,
   the menu says so, and the wallpaper falls back to normal behavior (a still frame between locks).
 - Switching to a specific aerial briefly restarts the wallpaper engine, so the desktop

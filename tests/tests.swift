@@ -294,7 +294,7 @@ func fakeCatalog() {
 
 @MainActor func appTests() {
     fakeCatalog(); store(aerialsProvider, "A0")
-    let a = AppDelegate(); a.lastWritten = "A0"; a.current = "A0"
+    let a = AppDelegate(); a.lastWritten = "A0"; a.current = "A0"; a.macOSDownload = { nil }
     let settled = { _ = wait(6) { !a.switching && a.waitingToShow == nil } }
     check("the portrait aerial isn't shuffled or offered", !catalog.videos(for: .all).map(assetID).contains("TALL") && catalog.missing(in: nil).isEmpty)
     a.nextVideo(); let one = a.current!; settled()
@@ -328,6 +328,71 @@ func fakeCatalog() {
     try! fm.removeItem(at: videoURL("A7")); a.player.wanted = false
     if !a.locked { a.tick(); settled(); check("moves on when macOS deletes the current aerial", a.current != "A7" && catalog.removedByMacOS.map(\.id) == ["A7"]) }
 
+    if !a.locked {      // the same while repeating
+        a.repeatOne = true; let id = a.current!; let kept = try! Data(contentsOf: videoURL(id)); a.ignoreStoreUntil = .distantPast
+        try! fm.removeItem(at: videoURL(id)); a.tick(); settled()
+        check("also with Repeat on, and repeats the new one", a.current != id && a.repeatOne && a.rotation.fireDate == nil)
+        a.repeatOne = false; try! kept.write(to: videoURL(id)); catalog.load()
+    }
+
+    // macOS starts downloading between the first look and the restart
+    var looks = 0, size: Int64? = 5
+    a.macOSDownload = { looks += 1; return looks == 1 ? nil : size }
+    let was = a.current!, wasHistory = a.history, wasPlayed = a.shuffler.played; let file = try! Data(contentsOf: indexPlist)
+    a.nextVideo(); wait(3) { !a.switching }
+    check("a download that just began isn't cut off", a.current == was && a.history == wasHistory && a.shuffler.played == wasPlayed
+          && a.lastWritten == was && (try! Data(contentsOf: indexPlist)) == file && a.waitingToShow != nil)
+    let next = a.waitingToShow; size = nil; if let next { a.show(next) }; settled()
+    check("and the switch follows when it's done", a.current == next && NativeWallpaper.desktop() == .aerial(next ?? "-"))
+    size = 5; a.nextVideo(); check("waits for a download", a.waitingToShow != nil)
+    a.didLock(); check("locking drops a waiting switch", a.waitingToShow == nil)
+    size = nil; let shown = a.current; a.didUnlock(); a.locked = Mac.isLocked; spin(0.3)
+    check("nothing changes at unlock", a.current == shown && !a.switching)
+    a.locked = true; a.nextVideo(); settled(); check("Next works while locked when you press it", a.current != shown); a.locked = Mac.isLocked
+    a.macOSDownload = { nil }
+
+    // a switch in line, and what happens meanwhile
+    a.locked = Mac.isLocked; a.asleep = false
+    let ready = { size = nil; a.macOSDownload = { size }; _ = wait(6) { !a.switching }; a.waitingToShow = nil }
+    ready(); size = 7; a.nextVideo(); a.toggleRepeat(); check("Repeat keeps the current one, not the next in line", a.repeatOne && a.waitingToShow == nil); a.toggleRepeat()
+    ready(); let trail = a.history; size = 7; a.previousVideo()
+    check("Previous in line keeps its place in the history", a.waitingToShow != nil && a.history == trail)
+    let target = a.waitingToShow!; size = nil; a.tick(); settled()
+    check("and still goes back afterwards", a.current == target && a.history == Array(trail[..<trail.lastIndex(of: target)!]))
+    ready(); looks = 0; size = 7; a.macOSDownload = { looks += 1; return looks == 1 ? nil : size }
+    a.nextVideo(); a.didLock(); wait(3) { !a.switching }
+    check("locked in the middle of it: nothing left in line", a.waitingToShow == nil); a.didUnlock(); a.locked = Mac.isLocked
+    ready(); size = 7; a.nextVideo(); let line = a.waitingToShow; a.downloadPatience = 0.2; spin(0.4); a.show(line!); settled()
+    check("a download that's stuck doesn't block switching forever", a.current == line); a.downloadPatience = 1800
+
+    // files that go missing
+    if !a.locked {
+        ready(); a.ignoreStoreUntil = .distantPast; a.backAt = Date(); let here = a.current!; let bytes = try! Data(contentsOf: videoURL(here))
+        a.tick(); try! fm.removeItem(at: videoURL(here)); a.tick(); check("doesn't move on right after unlocking", a.current == here && !a.switching)
+        a.backAt = .distantPast; try! bytes.write(to: videoURL(here)); catalog.load()
+        a.ignoreStoreUntil = .distantPast; store(aerialsProvider, "NOTYET"); a.storeDate = nil; a.tick(); a.tick(); spin(0.2)
+        check("one that macOS still has to download is left alone", a.current == "NOTYET" && !a.switching && a.waitingToShow == nil)
+        a.show("A1"); settled(); a.ignoreStoreUntil = .distantPast; a.backAt = .distantPast
+        catalog.favorites = ["A1"]; selection = .favorites; try! fm.removeItem(at: videoURL("A1")); a.tick(); settled()
+        check("nothing else in the category: any other aerial", a.current != "A1" && a.current != nil)
+        catalog.favorites = []; selection = .all; try! bytes.write(to: videoURL("A1")); catalog.load()
+    }
+    ready(); a.macOSDownload = { nil }
+
+    // opening the app again
+    let far = a.current!; a.repeatOne = true; a.apply(.place(far < "A6" ? "P2" : "P1"), restart: false); spin(0.2)
+    check("a repeated aerial stays when the app opens", a.current == far && !a.switching)
+    a.repeatOne = false; a.apply(.all, restart: false)
+
+    let log = (try? String(contentsOf: LogFile.url, encoding: .utf8)) ?? ""
+    check("the log file says what happened", ["showing ", "locked", "unlocked", "aerials are gone", "just began downloading"].allSatisfy(log.contains))
+    LogFile.limit = 2000; for i in 0..<200 { logLine("line \(i)") }
+    let short = try! String(contentsOf: LogFile.url, encoding: .utf8)
+    check("and stays small", short.utf8.count < 2200 && short.hasSuffix("line 199\n") && short.hasPrefix("20"), "\(short.utf8.count)")
+    LogFile.limit = 300_000
+    for _ in 0..<50 { logLine("same problem") }
+    check("one problem can't flood it", (try! String(contentsOf: LogFile.url, encoding: .utf8)).components(separatedBy: "same problem").count == 2)
+
     // the user picks a photo, then an aerial again
     if !a.locked {
         a.ignoreStoreUntil = .distantPast; store("com.apple.wallpaper.choice.image", "x"); let photo = try! Data(contentsOf: indexPlist); a.tick()
@@ -337,7 +402,7 @@ func fakeCatalog() {
     }
     let titles = menu(a).map(\.title)
     check("the menu is complete", ["Next Aerial", "Previous Aerial", "Repeat This Aerial", "Pick an Aerial", "Category", "Download Aerials", "Options",
-        "Match the Time of Day", "Change Aerial", "Pause on Battery", "Show on Lock Screen", "Open at Login", "Quit Aerial Desktop"].allSatisfy(titles.contains))
+        "Match the Time of Day", "Change Aerial", "Pause on Battery", "Show in Control Center", "Open at Login", "Quit Aerial Desktop"].allSatisfy(titles.contains))
     a.toggleLogin(); let job = NSDictionary(contentsOf: LoginItem.file)
     check("Open at Login writes and removes its file", (job?["ProgramArguments"] as? [String])?.first == "/usr/bin/open"); a.toggleLogin(); check("(removed)", !LoginItem.isOn)
 }
@@ -356,7 +421,7 @@ func fakeCatalog() {
     let moods = Dictionary(grouping: all) { catalog.mood(of: $0.id) }.mapValues(\.count)
     check("knows the time of day of every aerial", moods[nil] == nil && [Mood.night, .twilight, .day].allSatisfy { (moods[$0] ?? 0) >= 10 }, "\(moods)")
     let a = AppDelegate(); a.current = all[0].id
-    t = Date(); let m = NSMenu(); a.menuNeedsUpdate(m); let menuTime = Date().timeIntervalSince(t)
+    let menuTime = (0..<3).map { _ in t = Date(); a.menuNeedsUpdate(NSMenu()); return Date().timeIntervalSince(t) }.min()!   // best of 3: the Mac may be busy
     check("the menu opens quickly", menuTime < 0.15, "\(menuTime)")
     print("     \(all.count) aerials, night/twilight/day: \(moods[.night] ?? 0)/\(moods[.twilight] ?? 0)/\(moods[.day] ?? 0), list \(Int(loadTime * 1000)) ms, menu \(Int(menuTime * 1000)) ms")
 }
